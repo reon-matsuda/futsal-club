@@ -1,5 +1,5 @@
 /**
- * ロハス フットサル部 管理アプリ ― バックエンド（Google Apps Script）
+ * フットサル部 管理アプリ ― バックエンド（Google Apps Script）
  *
  * 構成：
  *   GitHub Pages（画面） ──fetch(POST)──▶ このGAS（API） ──▶ スプレッドシート（DB）
@@ -33,7 +33,7 @@ const SCHEMA = {
 };
 
 const DEFAULT_SETTINGS = {
-  club_name: 'ロハス フットサル部',
+  club_name: 'フットサル部',
   bib_colors: JSON.stringify(['オレンジ', '黄色', '青', 'ピンク', '緑', '白']),
   default_fee: '500',
   opening_balance: '0',
@@ -51,7 +51,7 @@ const LEVEL_MIN = 1, LEVEL_MAX = 5, LEVEL_DEFAULT = 3;
 //  入口
 // =====================================================================
 function doGet() {
-  return json_({ ok: true, message: 'Lohas Futsal API is running' });
+  return json_({ ok: true, message: 'Futsal Club API is running' });
 }
 
 function doPost(e) {

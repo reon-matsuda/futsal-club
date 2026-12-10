@@ -1,5 +1,5 @@
 /**
- * ロハス フットサル部アプリ ― 画面側（GitHub Pages で配信）
+ * フットサル部アプリ ― 画面側（GitHub Pages で配信）
  *
  * しくみ：
  *  - 起動時に GAS へ「bootstrap」を送り、自分が見てよいデータを一式もらう
@@ -10,7 +10,7 @@
   'use strict';
 
   const GAS_URL = (window.APP_CONFIG || {}).GAS_URL;
-  const TOKEN_KEY = 'lohas_futsal_token';
+  const TOKEN_KEY = 'futsal_club_token';
   const WD = '日月火水木金土';
 
   // ビブスの色名 → 画面に出す色
@@ -329,7 +329,7 @@
   // ===================================================================
   function renderAuth() {
     const reg = S.authMode === 'register';
-    return '<div class="auth-hero">' + heroIllust() + '<div class="auth-title">' + esc((S.pub && S.pub.settings && S.pub.settings.club_name) || 'ロハス フットサル部') + '</div><div class="muted center">出欠・チーム・試合の記録</div></div>' +
+    return '<div class="auth-hero">' + heroIllust() + '<div class="auth-title">' + esc((S.pub && S.pub.settings && S.pub.settings.club_name) || 'フットサル部') + '</div><div class="muted center">出欠・チーム・試合の記録</div></div>' +
       '<div class="card">' +
       '<div class="tabs"><button class="tab ' + (!reg ? 'active' : '') + '" onclick="App.authMode(\'login\')">ログイン</button>' +
       '<button class="tab ' + (reg ? 'active' : '') + '" onclick="App.authMode(\'register\')">はじめての人</button></div>' +
