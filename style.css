@@ -368,3 +368,6 @@ details.sc { margin-top: 8px; }
 .link-row { display: flex; justify-content: center; gap: 18px; flex-wrap: wrap; }
 .badge.first { background: #FFF0E0; color: #C0602A; }
 .first-line { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 6px; }
+.ref-line { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+.ref-line .muted { flex: 0 0 auto; font-size: 12px; }
+.ref-line select { flex: 1; font-size: 13px; padding: 6px; }

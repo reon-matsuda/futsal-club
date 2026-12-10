@@ -133,6 +133,9 @@
   const D = () => S.data;
   const memberOf = id => D().members.find(m => m.id === id);
   const eventOf = id => D().events.find(e => e.id === id);
+  const nameOf = id => (memberOf(id) || { name: '（退会）' }).name;
+  /** 自分が紹介した人のうち、この日に参加する人 */
+  const referredToday = ev => (D().me.referred || []).filter(id => attendeesOf(ev.id).some(a => a.member_id === id));
   const eventsDesc = () => D().events.slice().sort((a, b) => b.date.localeCompare(a.date));
   const attendeesOf = eid => D().attendance.filter(a => a.event_id === eid && a.status === 'yes');
   const myAttendance = eid => D().attendance.find(a => a.event_id === eid && a.member_id === D().me.id);
@@ -320,6 +323,14 @@
       '<p class="muted">参加費が変わる役職（要承認）は、管理者が承認したあとに反映されます。</p>' +
       '<p class="muted">年齢・熟練度はチーム分けのバランス、役職は参加費の計算に使います。年齢・熟練度は他のメンバーには表示されません。</p>';
   }
+  /** 新規登録の「紹介者を選ぶ」。一番上は初参加でない人向けの「（初参加ではない）」 */
+  function referrerField() {
+    const list = (S.pub && S.pub.referrers) || [];
+    return '<label class="lbl">紹介者を選ぶ</label><select id="pf-referrer"><option value="">選んでください</option>' +
+      '<option value="none">（初参加ではない）</option>' +
+      list.map(m => '<option value="' + esc(m.id) + '">' + esc(m.name) + '</option>').join('') + '</select>' +
+      '<p class="muted">はじめて参加する人は、誘ってくれた人を選んでください。初参加の日は本人も紹介者も参加費0円です。</p>';
+  }
   function readProfile() {
     const r = document.querySelector('input[name="pf-gender"]:checked');
     const l = document.querySelector('input[name="pf-level"]:checked');
@@ -337,7 +348,7 @@
       '<button class="tab ' + (reg ? 'active' : '') + '" onclick="App.authMode(\'register\')">はじめての人</button></div>' +
       '<label class="lbl">名前（参加名）</label><input id="au-name" autocomplete="username" placeholder="例：れおん">' +
       '<label class="lbl">パスワード（4文字以上）</label><input id="au-pass" type="password" autocomplete="' + (reg ? 'new-password' : 'current-password') + '">' +
-      (reg ? profileFields({}) + '<p class="muted">これまでフォームで出欠していた人は、同じ参加名で登録すると過去の記録が引き継がれます。</p>' : '') +
+      (reg ? profileFields({}) + referrerField() + '<p class="muted">これまでフォームで出欠していた人は、同じ参加名で登録すると過去の記録が引き継がれます。</p>' : '') +
       '<div class="spacer"></div><button class="btn" onclick="App.submitAuth()">' + (reg ? '登録してはじめる' : 'ログイン') + '</button>' +
       '</div>' +
       (reg ? '' : '<p class="muted center">パスワードを忘れたら管理者にリセットしてもらってください。</p>');
@@ -372,6 +383,10 @@
   }
   /** 初参加で0円になっている参加か（支払い前だけ） */
   const isFirstFree = a => a && a.fee_note === 'first' && !a.paid;
+  /** 紹介した人の初参加で0円になっている参加か */
+  const isReferrerFree = a => a && a.fee_note === 'referrer' && !a.paid;
+  /** 0円の理由つきの表示（通常は null） */
+  const freeLabel = a => isFirstFree(a) ? '初参加の為0円です！' : isReferrerFree(a) ? '紹介者の為0円です！' : null;
 
   /** 参加費の下の小さなリンク：「参加を取り消す」と、初参加の人には「初参加ではない」 */
   function cancelLink(ev, a) {
@@ -397,8 +412,9 @@
 
     // 本日の参加費
     html += '<div class="card fee-card"><div class="muted">本日の参加費</div>' +
-      (isFirstFree(mine)
-        ? '<div class="fee-first">🎉 初参加の為0円です！</div>'
+      (freeLabel(mine)
+        ? '<div class="fee-first">🎉 ' + freeLabel(mine) + '</div>' +
+          (isReferrerFree(mine) ? '<div class="muted">紹介した ' + referredToday(ev).map(id => esc(nameOf(id))).join('・') + ' さんが今日初参加です</div>' : '')
         : '<div class="fee-big">' + yen(mine.fee) + '</div>' +
           (mine.paid ? '<span class="badge ok">支払い済み</span>' : mine.fee ? '<span class="badge warn">未払い：受付で支払ってください</span>' : '<span class="badge">無料</span>')) +
       cancelLink(ev, mine) + '</div>';
@@ -438,7 +454,7 @@
       '<div class="event-date">' + fmtDate(ev.date, true) + statusBadge(ev) + '</div>' +
       '<div class="muted" style="margin-top:4px">' + eventInfoLine(ev) + '　参加予定 ' + attendeesOf(ev.id).length + '人</div>' +
       (ev.note ? '<div style="margin-top:6px;font-size:14px">' + esc(ev.note) + '</div>' : '');
-    if (going) html += '<div class="spacer"></div><div class="center"><span class="badge ok">✅ 参加予定（' + (isFirstFree(mine) ? '初参加の為0円です！' : '参加費 ' + yen(mine.fee)) + '）</span></div>' + cancelLink(ev, mine);
+    if (going) html += '<div class="spacer"></div><div class="center"><span class="badge ok">✅ 参加予定（' + (freeLabel(mine) || '参加費 ' + yen(mine.fee)) + '）</span></div>' + cancelLink(ev, mine);
     else if (ev.status === 'open') html += '<div class="spacer"></div>' + joinButton(ev, '参加する') + '<p class="muted center">当日マイページから押してもOKです</p>';
     return html + '</div>';
   }
@@ -851,7 +867,9 @@
   function attRow(ev, m, a) {
     const yes = a && a.status === 'yes';
     return '<div class="att-row"><div>' + nameTag(m.id) + (m.title ? '<span class="badge">' + esc(m.title) + '</span>' : '') +
-      (yes && a.fee_note === 'first' ? '<span class="badge first">初参加</span>' : '') + (m.hasAccount === false ? '<span class="badge gray">未登録</span>' : '') + '</div>' +
+      (yes && a.fee_note === 'first' ? '<span class="badge first">初参加</span>' : '') +
+      (yes && a.fee_note === 'referrer' ? '<span class="badge first">紹介者</span>' : '') +
+      (m.referrer_id && yes && a.fee_note === 'first' ? '<span class="muted" style="font-size:11px">（紹介：' + esc(nameOf(m.referrer_id)) + '）</span>' : '') + (m.hasAccount === false ? '<span class="badge gray">未登録</span>' : '') + '</div>' +
       '<button class="toggle ' + (yes ? 'on' : '') + '" onclick="App.setAttendance(\'' + ev.id + '\',\'' + m.id + '\',' + (yes ? "'no'" : "'yes'") + ')">' + (yes ? '参加' : a ? '不参加' : '未回答') + '</button>' +
       (yes ? '<input type="number" inputmode="numeric" value="' + a.fee + '" onchange="App.setFee(\'' + a.id + '\',this.value)">' +
              '<button class="toggle ' + (a.paid ? 'paid' : '') + '" onclick="App.setPaid(\'' + a.id + '\',' + !a.paid + ')">' + (a.paid ? '支払済' : '未払い') + '</button>'
@@ -968,6 +986,8 @@
         '<select onchange="App.updateMember(\'' + m.id + '\',{gender:this.value})">' + ['男', '女'].map(g => '<option' + (m.gender === g ? ' selected' : '') + '>' + g + '</option>').join('') + (m.gender ? '' : '<option selected value="">性別?</option>') + '</select>' +
         '<select onchange="App.updateMember(\'' + m.id + '\',{level:this.value})">' + LEVELS.map(l => '<option value="' + l[0] + '"' + (m.level === l[0] ? ' selected' : '') + '>熟練度★' + l[0] + '</option>').join('') + '</select>' +
         '<select onchange="App.updateMember(\'' + m.id + '\',{title:this.value})">' + titleOpts(m.title) + '</select></div>' +
+        '<div class="ref-line"><span class="muted">紹介者</span><select onchange="App.updateMember(\'' + m.id + '\',{referrer_id:this.value})">' +
+          '<option value="">（なし）</option>' + list.filter(x => x.id !== m.id).map(x => '<option value="' + x.id + '"' + (m.referrer_id === x.id ? ' selected' : '') + '>' + esc(x.name) + '</option>').join('') + '</select></div>' +
         '<div class="row" style="margin-top:6px;justify-content:flex-end">' +
         '<button class="btn sub sm" style="flex:0 0 auto" onclick="App.renameMember(\'' + m.id + '\')">名前変更</button>' +
         (m.hasAccount && m.role !== 'owner' ? '<button class="btn sub sm" style="flex:0 0 auto" onclick="App.resetPassword(\'' + m.id + '\')">PWリセット</button>' : '') +
@@ -1110,7 +1130,7 @@
     async submitAuth() {
       const reg = S.authMode === 'register';
       const payload = { name: val('au-name'), password: document.getElementById('au-pass').value };
-      if (reg) Object.assign(payload, readProfile());
+      if (reg) Object.assign(payload, readProfile(), { referrer: val('pf-referrer') });
       try {
         const r = await api(reg ? 'register' : 'login', payload);
         S.token = r.token;

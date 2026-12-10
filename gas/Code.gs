@@ -16,7 +16,7 @@ const TZ = 'Asia/Tokyo';
 // ===== シート定義（1行目が見出し。列を増やすときはここに追記するだけ） =====
 const SCHEMA = {
   // level＝熟練度(1〜5)  birth_year＝生まれ年（年齢は毎年変わるので生まれ年で保存し、表示や計算のときに年齢へ換算）
-  Members:    ['id', 'name', 'pass_hash', 'salt', 'gender', 'level', 'title', 'role', 'active', 'created_at', 'birth_year', 'avatar', 'title_pending', 'not_first'],
+  Members:    ['id', 'name', 'pass_hash', 'salt', 'gender', 'level', 'title', 'role', 'active', 'created_at', 'birth_year', 'avatar', 'title_pending', 'not_first', 'referrer_id'],
   Sessions:   ['token', 'member_id', 'expires_at'],
   // published_at：チーム・対戦表をメンバーに配信した日時（空＝下書き。管理者にしか見えない）
   Events:     ['id', 'date', 'start_time', 'place', 'fee_default', 'status', 'format', 'note', 'created_at', 'published_at'],
@@ -97,7 +97,7 @@ function setup() {
 // =====================================================================
 const API = {
   // --- ログイン前でも使える ---
-  publicInfo: () => ({ settings: getSettings_(), titles: titlesList_() }),
+  publicInfo: () => ({ settings: getSettings_(), titles: titlesList_(), referrers: referrerList_() }),
 
   // --- アカウント ---
   register: req => register_(req),
@@ -299,6 +299,27 @@ function titlePatch_(requested, current) {
   return { title: requested, title_pending: '' };
 }
 
+/** 新規登録の「紹介者」の選択肢：アカウント登録済みで在籍中のメンバー（名前だけ） */
+function referrerList_() {
+  return readAll_('Members').filter(m => m.pass_hash && bool_(m.active))
+    .map(m => ({ id: m.id, name: m.name }))
+    .sort((a, b) => a.name.localeCompare(b.name, 'ja'));
+}
+
+/**
+ * 紹介者の入力値を確認する。
+ *  'none' … 「（初参加ではない）」を選んだ → { not_first: true }
+ *  メンバーID … その人を紹介者にする（初参加扱いは自動判定）
+ */
+function referrerFromReq_(req, selfId) {
+  const r = String(req.referrer === undefined ? '' : req.referrer);
+  if (!r) throw new Error('紹介者を選んでください（初参加でない人は「（初参加ではない）」）');
+  if (r === 'none') return { not_first: true, referrer_id: '' };
+  const m = readAll_('Members').find(x => x.id === r && bool_(x.active));
+  if (!m || m.id === selfId) throw new Error('紹介者が見つかりません');
+  return { not_first: false, referrer_id: m.id };
+}
+
 function titlesList_() {
   return readAll_('Titles').map(t => ({ title: t.title, fee: num_(t.fee), sort: Number(t.sort) || 99 }))
     .sort((a, b) => a.sort - b.sort);
@@ -315,6 +336,7 @@ function register_(req) {
   // 名前の重複を先に確認（入力ミスより先に「もう登録済み」と伝えた方が分かりやすい）
   if (existing && existing.pass_hash) throw new Error('その名前はすでに登録されています。ログインしてください');
   const prof = profileFromReq_(req);
+  const ref = referrerFromReq_(req, existing ? existing.id : '');
   const salt = Utilities.getUuid();
   let memberId;
 
@@ -323,7 +345,7 @@ function register_(req) {
     // 旧データから取り込んだ「アカウント未作成」のメンバーなら、そのまま引き継げる。
     // まだオーナーがいなければ、引き継いだ人をオーナーにする（旧データ取り込み後の最初の登録者）
     const becomeOwner = !hasOwner;
-    update_('Members', existing._row, Object.assign({ pass_hash: hash_(pw, salt), salt: salt, active: true }, prof,
+    update_('Members', existing._row, Object.assign({ pass_hash: hash_(pw, salt), salt: salt, active: true }, prof, ref,
       becomeOwner ? { title: prof.title, title_pending: '', role: 'owner' } : titlePatch_(prof.title, existing.title)));
     memberId = existing.id;
   } else {
@@ -335,7 +357,7 @@ function register_(req) {
       title: hasOwner ? titlePatch_(prof.title, '').title : prof.title,
       title_pending: hasOwner ? titlePatch_(prof.title, '').title_pending : '',
       role: hasOwner ? 'member' : 'owner', // 最初の登録者がオーナー
-      active: true, created_at: now_(),
+      active: true, created_at: now_(), not_first: ref.not_first, referrer_id: ref.referrer_id,
     });
   }
   return { token: createSession_(memberId) };
@@ -426,6 +448,16 @@ function approveTitle_(req) {
   return buildData_(m.id === me.id ? Object.assign({}, me, req.approve ? { title: m.title_pending } : {}, { title_pending: '' }) : me);
 }
 
+/** 本人と、本人を紹介した人の参加費をまとめて見直す（紹介者の0円は紹介した人の初参加しだいで変わる） */
+function recalcRelated_(member) {
+  recalcUpcomingFees_(member);
+  if (member.referrer_id) recalcById_(member.referrer_id);
+}
+function recalcById_(id) {
+  const m = readAll_('Members').find(x => x.id === id);
+  if (m) recalcUpcomingFees_(m);
+}
+
 /** 役職が変わったとき、今日以降・未払いの参加費を新しい役職で計算し直す */
 function recalcUpcomingFees_(member) {
   const today = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd');
@@ -481,6 +513,7 @@ function buildData_(me) {
       o.birth_year = num_(m.birth_year);
       o.title_pending = m.title_pending || '';
       o.not_first = bool_(m.not_first);
+      o.referrer_id = m.referrer_id || '';
     }
     return o;
   });
@@ -506,7 +539,8 @@ function buildData_(me) {
     me: { id: me.id, name: me.name, gender: me.gender, title: me.title, role: me.role, isAdmin: admin,
           level: Number(me.level) || LEVEL_DEFAULT, birth_year: num_(me.birth_year),
           created_at: String(me.created_at || '').slice(0, 10), avatar: me.avatar || '', title_pending: me.title_pending || '',
-          not_first: bool_(me.not_first) },
+          not_first: bool_(me.not_first), referrer_id: me.referrer_id || '',
+          referred: readAll_('Members').filter(m => m.referrer_id === me.id).map(m => m.id) },
     members: members,
     events: events.map(e => Object.assign(strip_(e), { fee_default: num_(e.fee_default) })),
     attendance: attendance,
@@ -533,7 +567,7 @@ function getEvent_(id) {
 function feeCtx_() {
   return {
     titles: readAll_('Titles'), settings: getSettings_(), events: readAll_('Events'),
-    attendance: readAll_('Attendance'), history: readAll_('TeamHistory'),
+    attendance: readAll_('Attendance'), history: readAll_('TeamHistory'), members: readAll_('Members'),
   };
 }
 
@@ -553,7 +587,8 @@ function isFirst_(member, ev, ctx) {
 
 /**
  * 参加費の決め方：役職に金額が設定されていればそれ、なければ開催日の参加費、なければ既定値。
- * ただし初参加の人は 0円（note: 'first'）。役職ですでに0円の人は役職のほうを優先する
+ * ただし初参加の人は 0円（note: 'first'）、その人の紹介者も同じ日は 0円（note: 'referrer'）。
+ * 役職ですでに0円の人は役職のほうを優先する
  */
 function feeInfo_(member, ev, ctx) {
   ctx = ctx || feeCtx_();
@@ -563,6 +598,10 @@ function feeInfo_(member, ev, ctx) {
   else if (num_(ev.fee_default) !== null) fee = Number(ev.fee_default);
   else fee = ctx.settings.default_fee;
   if (fee > 0 && isFirst_(member, ev, ctx)) return { fee: 0, note: 'first' };
+  // 紹介した人がこの日に初参加で参加するなら、紹介者も0円
+  if (fee > 0 && ctx.members.some(r => r.referrer_id === member.id && bool_(r.active) &&
+      ctx.attendance.some(a => a.event_id === ev.id && a.member_id === r.id && a.status === 'yes') &&
+      isFirst_(r, ev, ctx))) return { fee: 0, note: 'referrer' };
   return { fee: fee, note: '' };
 }
 
@@ -583,8 +622,8 @@ function upsertAttendance_(ev, member, status) {
       fee: f.fee, fee_note: f.note, paid: false, paid_at: '', updated_at: now_(),
     });
   }
-  // 参加・取り消しで「どの回が初参加か」が変わるので、ほかの回の参加費も見直す
-  recalcUpcomingFees_(member);
+  // 参加・取り消しで「どの回が初参加か」「紹介者が0円か」が変わるので、ほかの回・紹介者の参加費も見直す
+  recalcRelated_(member);
 }
 
 function rsvp_(req) {
@@ -600,7 +639,7 @@ function declareNotFirst_(req) {
   const me = auth_(req);
   update_('Members', me._row, { not_first: true });
   const m = Object.assign({}, me, { not_first: true });
-  recalcUpcomingFees_(m);
+  recalcRelated_(m);
   return buildData_(m);
 }
 
@@ -1037,8 +1076,15 @@ function updateMember_(req) {
     patch.active = !!p.active;
   }
   if (p.not_first !== undefined) patch.not_first = !!p.not_first; // 管理者が初参加扱いを外す／戻す
+  if (p.referrer_id !== undefined) { // 管理者が紹介者を変更（空欄＝なし）
+    const rid = String(p.referrer_id || '');
+    if (rid && (rid === m.id || !readAll_('Members').some(x => x.id === rid))) throw new Error('紹介者が見つかりません');
+    patch.referrer_id = rid;
+  }
   update_('Members', m._row, patch);
-  if (patch.title !== undefined || patch.not_first !== undefined) recalcUpcomingFees_(Object.assign({}, m, patch));
+  const after = Object.assign({}, m, patch);
+  if (patch.title !== undefined || patch.not_first !== undefined || patch.referrer_id !== undefined) recalcRelated_(after);
+  if (patch.referrer_id !== undefined && m.referrer_id && m.referrer_id !== patch.referrer_id) recalcById_(m.referrer_id); // 前の紹介者も見直す
   return buildData_(me);
 }
 
@@ -1076,10 +1122,15 @@ function mergeMembers_(req) {
   readAll_('Teams').filter(t => t.member_id === fromId).forEach(t => update_('Teams', t._row, { member_id: intoId }));
   readAll_('Goals').filter(g => g.member_id === fromId).forEach(g => update_('Goals', g._row, { member_id: intoId }));
   readAll_('TeamHistory').filter(h => h.member_id === fromId).forEach(h => update_('TeamHistory', h._row, { member_id: intoId }));
+  // 紹介者のつながりも引き継ぐ
+  readAll_('Members').filter(m => m.referrer_id === fromId && m.id !== intoId).forEach(m => update_('Members', m._row, { referrer_id: intoId }));
+  const intoRow = readAll_('Members').find(m => m.id === intoId);
+  if (intoRow && !intoRow.referrer_id && from.referrer_id && from.referrer_id !== intoId) update_('Members', intoRow._row, { referrer_id: from.referrer_id });
+  if (intoRow && intoRow.referrer_id === fromId) update_('Members', intoRow._row, { referrer_id: '' });
   deleteWhere_('Sessions', s => s.member_id === fromId);
   deleteWhere_('Members', m => m.id === fromId);
   const into = readAll_('Members').find(m => m.id === intoId);
-  if (into) recalcUpcomingFees_(into); // 履歴がつながったので初参加判定をやり直す
+  if (into) recalcRelated_(into); // 履歴がつながったので初参加判定をやり直す
   return buildData_(me);
 }
 
