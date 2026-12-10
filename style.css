@@ -371,3 +371,53 @@ details.sc { margin-top: 8px; }
 .ref-line { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
 .ref-line .muted { flex: 0 0 auto; font-size: 12px; }
 .ref-line select { flex: 1; font-size: 13px; padding: 6px; }
+
+/* ----- チーム発表（でかでか） ----- */
+.announce { padding: 24px 16px 18px; border-width: 2px; }
+.announce-head { display: inline-block; font-size: 15px; font-weight: 700; color: var(--coral-ink); background: #fff; border-radius: 999px; padding: 4px 14px; box-shadow: var(--shadow); animation: pop-in .5s ease-out; }
+.announce .big { font-size: 26px; margin-top: 12px; }
+.announce .big b { font-size: 56px; }
+.bib-line.bib-big { font-size: 18px; display: flex; align-items: center; justify-content: center; gap: 8px; }
+.bib-line.bib-big b { font-size: 26px; color: var(--ink); }
+.bib-line.bib-big .bib-swatch { width: 28px; height: 28px; border-radius: 8px; }
+@keyframes pop-in { from { transform: scale(.6); opacity: 0; } to { transform: scale(1); opacity: 1; } }
+
+/* ----- 自分のチーム（小） ----- */
+.team-strip { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-left: 6px solid var(--bib, #ccc); }
+.team-strip > div { flex: 1; font-size: 14px; }
+
+/* ----- 試合中 ----- */
+.live-card.on { border: 2px solid #E5484D; }
+.live-head { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 16px; margin-bottom: 10px; flex-wrap: wrap; }
+.live-head .muted { font-weight: 500; font-size: 12px; }
+.live-dot { width: 10px; height: 10px; border-radius: 50%; background: #E5484D; animation: live-blink 1.2s infinite; }
+@keyframes live-blink { 50% { opacity: .25; } }
+.live-teams { display: grid; grid-template-columns: 1fr auto 1fr; gap: 8px; align-items: start; }
+.live-side { border-radius: 14px; padding: 10px 8px; background: color-mix(in srgb, var(--bib, #ddd) 16%, #fff); border: 1.5px solid color-mix(in srgb, var(--bib, #ddd) 45%, #fff); text-align: center; }
+.live-side.mine { box-shadow: 0 0 0 3px #F4C24E; }
+.ls-team { font-size: 15px; display: flex; align-items: center; justify-content: center; gap: 6px; }
+.ls-team b { font-size: 22px; }
+.ls-bib { font-size: 12px; color: var(--sub); margin: 2px 0 6px; }
+.ls-members { font-size: 13px; line-height: 1.7; }
+.ls-members small { color: var(--coral-ink); font-size: 10px; }
+.live-score { font-size: 34px; font-weight: 800; align-self: center; text-align: center; min-width: 76px; }
+.live-score span { margin: 0 4px; color: var(--sub); }
+.live-score .vs { font-size: 18px; }
+.badge.live { background: #FDE8E8; color: #C62828; }
+
+/* ----- 管理：試合の設定 ----- */
+.err-text { color: #D32F2F; font-weight: 700; font-size: 13px; margin-top: 6px; }
+.err-text:empty { display: none; }
+.btn:disabled { opacity: .45; cursor: not-allowed; }
+.stage-label { font-weight: 700; margin: 10px 0 6px; display: flex; align-items: center; gap: 6px; }
+.stage-no { font-size: 12px; background: var(--coral-weak); color: var(--coral-ink); border-radius: 999px; padding: 1px 8px; margin-right: 4px; }
+.stage-past { border: 1px solid var(--line); border-radius: 12px; padding: 6px 10px; margin-bottom: 8px; }
+.stage-past summary { cursor: pointer; font-weight: 700; font-size: 14px; }
+.format-pick { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.format-pick .fp { border: 1.5px solid var(--line); border-radius: 14px; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+.format-pick .fp-t { font-weight: 700; font-size: 16px; }
+.format-pick .fp .btn { margin-top: auto; }
+.am-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+.am-st { display: flex; align-items: center; gap: 6px; }
+.am-st .btn { width: auto; }
+.admin-match.live { background: #FFF5F5; border-radius: 12px; padding: 12px 8px; }

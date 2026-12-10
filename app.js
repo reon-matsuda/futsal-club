@@ -81,8 +81,8 @@
    * Content-Type を指定しない（= text/plain）ことで、ブラウザの事前確認（CORSプリフライト）を避けている。
    * GAS はプリフライトに応答できないため、これが GitHub Pages ⇔ GAS をつなぐ定番の書き方。
    */
-  async function api(action, payload) {
-    loading(true);
+  async function api(action, payload, quiet) {
+    if (!quiet) loading(true); // 自動更新（quiet）のときは「読み込み中」を出さない
     try {
       const res = await fetch(GAS_URL, {
         method: 'POST',
@@ -95,7 +95,7 @@
       }
       return j.data;
     } finally {
-      loading(false);
+      if (!quiet) loading(false);
     }
   }
 
@@ -155,7 +155,22 @@
     return Object.values(g).sort((a, b) => a.key.localeCompare(b.key));
   }
   const teamOfMember = (eid, mid) => teamsOf(eid).find(t => t.members.includes(mid));
-  const matchesOf = eid => D().matches.filter(m => m.event_id === eid).sort((a, b) => a.round - b.round || a.slot - b.slot);
+  const matchesOf = eid => D().matches.filter(m => m.event_id === eid).sort((a, b) => a.stage - b.stage || a.round - b.round || a.slot - b.slot);
+  const FORMAT_LABEL = { league: 'リーグ戦', tournament: 'トーナメント' };
+  /**
+   * 1日の試合を「部」ごとにまとめる（リーグ戦 → トーナメント → … と途中で切り替えた場合に何部かになる）
+   * 戻り値：[{ stage: 1, type: 'league', matches: [...] }, ...]
+   */
+  function stagesOf(eid) {
+    const g = {};
+    matchesOf(eid).forEach(m => { (g[m.stage] = g[m.stage] || { stage: m.stage, type: m.type, matches: [] }).matches.push(m); });
+    return Object.values(g).sort((a, b) => a.stage - b.stage);
+  }
+  /** 部の見出し（部が1つだけなら「第1部」は付けない） */
+  const stageTitle = (st, multi) => (multi ? '第' + st.stage + '部　' : '') + FORMAT_LABEL[st.type];
+  const maxRoundOf = ms => Math.max.apply(null, ms.map(m => m.round).concat([1]));
+  /** 同じ部の試合だけ */
+  const sameStage = m => matchesOf(m.event_id).filter(x => x.stage === m.stage);
   const isScored = m => m.home_score !== null && m.away_score !== null;
 
   function winnerOf(m) {
@@ -176,10 +191,10 @@
   }
 
   /** リーグ戦の順位表（勝点 → 得失点差 → 総得点） */
-  function standings(eid) {
+  function standings(eid, list) {
     const st = {};
     teamsOf(eid).forEach(t => { st[t.key] = { key: t.key, bib: t.bib, p: 0, w: 0, d: 0, l: 0, gf: 0, ga: 0, pts: 0 }; });
-    matchesOf(eid).filter(m => m.type === 'league' && isScored(m)).forEach(m => {
+    (list || matchesOf(eid)).filter(m => m.type === 'league' && isScored(m)).forEach(m => {
       const h = st[m.home], a = st[m.away];
       if (!h || !a) return;
       h.p++; a.p++;
@@ -217,7 +232,7 @@
                    my: mineHome ? m.home_score : m.away_score, opp: mineHome ? m.away_score : m.home_score });
       });
     });
-    return out.sort((a, b) => b.ev.date.localeCompare(a.ev.date) || b.m.round - a.m.round || b.m.slot - a.m.slot);
+    return out.sort((a, b) => b.ev.date.localeCompare(a.ev.date) || b.m.stage - a.m.stage || b.m.round - a.m.round || b.m.slot - a.m.slot);
   }
 
   // ===================================================================
@@ -396,7 +411,10 @@
     return links.length ? '<div class="center link-row">' + links.join('') + '</div>' : '';
   }
 
-  /** 当日の表示：参加ボタン → 参加費 → チーム → 試合 */
+  /**
+   * 当日の表示：参加ボタン → 参加費 → チーム発表（OKを押すまで大きく表示） → 試合中
+   * チーム・試合は管理者が「配信」してから表示する（管理者本人のマイページでも同じ）
+   */
   function renderToday(ev) {
     const me = D().me;
     const mine = myAttendance(ev.id);
@@ -411,7 +429,7 @@
     html += '</div>';
 
     // 本日の参加費
-    html += '<div class="card fee-card"><div class="muted">本日の参加費</div>' +
+    const feeCard = '<div class="card fee-card"><div class="muted">本日の参加費</div>' +
       (freeLabel(mine)
         ? '<div class="fee-first">🎉 ' + freeLabel(mine) + '</div>' +
           (isReferrerFree(mine) ? '<div class="muted">紹介した ' + referredToday(ev).map(id => esc(nameOf(id))).join('・') + ' さんが今日初参加です</div>' : '')
@@ -419,23 +437,15 @@
           (mine.paid ? '<span class="badge ok">支払い済み</span>' : mine.fee ? '<span class="badge warn">未払い：受付で支払ってください</span>' : '<span class="badge">無料</span>')) +
       cancelLink(ev, mine) + '</div>';
 
-    // 本日のチーム
-    const team = teamOfMember(ev.id, me.id);
-    if (!team) return html + '<div class="card center muted">チーム発表をお待ちください⚽</div>';
-    const mates = team.members.filter(id => id !== me.id);
-    const bibHex = bibCss(team.bib);
-    // 自分のキャラは決めポーズ。今日ゴールを決めていたらバンザイ！
-    const scoredToday = D().goals.some(g => g.event_id === ev.id && g.member_id === me.id);
-    const myPose = scoredToday ? 'cheer' : (avatarCfg(me.id).pose || 'wave');
-    html += '<div class="my-team" style="--bib:' + bibHex + '">' +
-      '<div class="my-team-label">本日のチーム</div>' +
-      '<div class="big">あなたは <b>' + esc(team.key) + '</b> チーム！</div>' +
-      (team.bib ? '<div class="bib-line"><span class="bib-swatch"></span>ビブスは「' + esc(team.bib) + '」です</div>' : '') +
-      '<div class="crew">' + [me.id].concat(mates).map(id =>
-        '<div class="crew-p' + (id === me.id ? ' me' : '') + '">' + avatarOf(id, { shirt: bibHex, size: id === me.id ? 88 : 74, pose: id === me.id ? myPose : 'idle' }) +
-        '<div class="crew-n">' + (id === me.id ? 'あなた' : nameTag(id)) + '</div></div>').join('') + '</div></div>';
+    const team = isPublished(ev) ? teamOfMember(ev.id, me.id) : null;
+    if (!team) return html + feeCard + '<div class="card center muted">チーム発表をお待ちください⚽</div>';
 
-    // 本日の試合
+    // チーム発表：OK を押すまでは大きく表示
+    if (!isAcked(ev)) return html + announceCard(ev, team) + feeCard;
+
+    html += liveCard(ev, team) + myTeamStrip(ev, team) + feeCard;
+
+    // 本日の自分の試合
     const myMatches = matchesOf(ev.id).filter(m => m.home === team.key || m.away === team.key);
     if (myMatches.length) {
       const myGoals = D().goals.filter(g => g.event_id === ev.id && g.member_id === me.id).length;
@@ -444,6 +454,85 @@
         '<div class="spacer"></div><button class="btn sub sm" onclick="App.openMatches(\'' + ev.id + '\')">対戦表・順位を見る</button></div>';
     }
     return html;
+  }
+
+  // ----- チーム発表を見たか（OKを押したか）。配信し直されたら、もう一度表示する -----
+  const ackKey = ev => 'futsal_ack_' + ev.id + '_' + ev.published_at;
+  function isAcked(ev) { try { return localStorage.getItem(ackKey(ev)) === '1'; } catch (e) { return !!S.acked && S.acked[ackKey(ev)]; } }
+  function setAcked(ev, on) {
+    try { on ? localStorage.setItem(ackKey(ev), '1') : localStorage.removeItem(ackKey(ev)); }
+    catch (e) { S.acked = S.acked || {}; S.acked[ackKey(ev)] = on; }
+  }
+
+  /** チーム発表（でかでか表示） */
+  function announceCard(ev, team) {
+    const me = D().me;
+    const bibHex = bibCss(team.bib);
+    const mates = team.members.filter(id => id !== me.id);
+    return '<div class="my-team announce" style="--bib:' + bibHex + '">' +
+      '<div class="announce-head">📣 チームが発表されました！</div>' +
+      '<div class="big">あなたは <b>' + esc(team.key) + '</b> チーム！</div>' +
+      (team.bib ? '<div class="bib-line bib-big"><span class="bib-swatch"></span>ビブスは「<b>' + esc(team.bib) + '</b>」です</div>' : '') +
+      '<div class="crew">' + [me.id].concat(mates).map(id =>
+        '<div class="crew-p' + (id === me.id ? ' me' : '') + '">' + avatarOf(id, { shirt: bibHex, size: id === me.id ? 88 : 74, pose: id === me.id ? (avatarCfg(me.id).pose || 'wave') : 'idle' }) +
+        '<div class="crew-n">' + (id === me.id ? 'あなた' : nameTag(id)) + '</div></div>').join('') + '</div>' +
+      '<div class="spacer"></div><button class="btn big-btn" onclick="App.ackTeam(\'' + ev.id + '\')">OK</button></div>';
+  }
+
+  /** OK後に出す、自分のチームの小さな表示 */
+  function myTeamStrip(ev, team) {
+    return '<div class="card team-strip" style="--bib:' + bibCss(team.bib) + '"><span class="bib-swatch"></span>' +
+      '<div>あなたは <b>' + esc(team.key) + '</b> チーム' + (team.bib ? '・ビブス「' + esc(team.bib) + '」' : '') + '</div>' +
+      '<button class="linkish" style="margin:0" onclick="App.unackTeam(\'' + ev.id + '\')">チーム発表を見る</button></div>';
+  }
+
+  /**
+   * いま注目する試合：「試合中」の試合（自分のチームの試合を優先）→ なければ、いまの部でまだ終わっていない最初の試合
+   */
+  function currentMatch(ev, myKey) {
+    const ms = matchesOf(ev.id).filter(m => m.home && m.away);
+    const live = ms.filter(m => m.status === 'live');
+    const lv = live.find(m => m.home === myKey || m.away === myKey) || live[0];
+    if (lv) return { m: lv, live: true };
+    const next = ms.find(m => m.status !== 'done' && m.stage === ev.stage) || ms.find(m => m.status !== 'done');
+    return next ? { m: next, live: false } : null;
+  }
+
+  /** 「試合中」カード：どこ対どこ・メンバー・ビブスの色・スコア */
+  function liveCard(ev, team) {
+    const all = matchesOf(ev.id);
+    const refresh = '<div class="center"><button class="linkish" onclick="App.refresh()"><i class="fa-solid fa-rotate-right"></i> 最新の状態に更新</button></div>';
+    const cur = currentMatch(ev, team.key);
+    if (!cur) {
+      const msg = !all.length || !ev.format ? (all.length ? '次の試合を準備中です。少しお待ちください⚽' : '試合の組み合わせを準備中です。少しお待ちください⚽')
+        : '本日の試合はすべて終了しました。おつかれさまでした！🎉';
+      return '<div class="card live-card center"><p style="margin:6px 0">' + msg + '</p>' + refresh + '</div>';
+    }
+    const m = cur.m;
+    const st = sameStage(m);
+    const no = st.indexOf(m) + 1;
+    const multi = stagesOf(ev.id).length > 1;
+    const label = (multi ? '第' + m.stage + '部 ' : '') + FORMAT_LABEL[m.type] + '・第' + no + '試合' + (m.type === 'tournament' ? '（' + roundName(m.round, maxRoundOf(st)) + '）' : '');
+    const side = key => {
+      const t = teamsOf(ev.id).find(x => x.key === key) || { members: [], bib: '' };
+      return '<div class="live-side' + (key === team.key ? ' mine' : '') + '" style="--bib:' + bibCss(t.bib) + '">' +
+        '<div class="ls-team"><span class="bib-swatch"></span><b>' + esc(key) + '</b>チーム</div>' +
+        '<div class="ls-bib">' + (t.bib ? 'ビブス：' + esc(t.bib) : 'ビブスなし') + '</div>' +
+        '<div class="ls-members">' + t.members.map(id => '<div>' + nameTag(id) + (id === D().me.id ? '<small>（あなた）</small>' : '') + '</div>').join('') + '</div></div>';
+    };
+    const score = isScored(m) ? m.home_score + '<span>-</span>' + m.away_score : '<span class="vs">vs</span>';
+    const pk = m.home_pk !== null && m.away_pk !== null ? '<div class="muted">PK ' + m.home_pk + '-' + m.away_pk + '</div>' : '';
+    const playing = m.home === team.key || m.away === team.key;
+    let note = '';
+    if (!playing) {
+      const nx = all.find(x => x !== m && x.status !== 'done' && (x.home === team.key || x.away === team.key));
+      note = '<p class="muted center">あなたの ' + esc(team.key) + 'チームは休憩中' +
+        (nx ? '。次は第' + (sameStage(nx).indexOf(nx) + 1) + '試合（vs ' + esc(nx.home === team.key ? nx.away : nx.home) + 'チーム）です' : 'です') + '</p>';
+    }
+    return '<div class="card live-card' + (cur.live ? ' on' : '') + '">' +
+      '<div class="live-head">' + (cur.live ? '<span class="live-dot"></span>試合中' : '⏱ 次の試合') + '<span class="muted">' + label + '</span></div>' +
+      '<div class="live-teams">' + side(m.home) + '<div class="live-score">' + score + pk + '</div>' + side(m.away) + '</div>' +
+      scorersLine(m.id) + note + refresh + '</div>';
   }
 
   /** 当日以外：次回の予定（前もって参加を押しておくこともできる） */
@@ -672,37 +761,42 @@
     const ev = eventOf(S.matchEventId);
     const myTeam = teamOfMember(ev.id, D().me.id);
     const myKey = myTeam && myTeam.key;
-    const ms = matchesOf(ev.id);
-    const isTour = ms.some(m => m.type === 'tournament');
+    const stages = stagesOf(ev.id);
+    const multi = stages.length > 1;
 
     let html = '<div class="card"><select onchange="App.openMatches(this.value)">' +
-      evs.map(e => '<option value="' + e.id + '"' + (e.id === ev.id ? ' selected' : '') + '>' + fmtDate(e.date, true) + '（' + (matchesOf(e.id).some(m => m.type === 'tournament') ? 'トーナメント' : 'リーグ戦') + '）</option>').join('') +
+      evs.map(e => '<option value="' + e.id + '"' + (e.id === ev.id ? ' selected' : '') + '>' + fmtDate(e.date, true) + '（' + stagesOf(e.id).map(st => FORMAT_LABEL[st.type]).join('→') + '）</option>').join('') +
       '</select>' + (myKey ? '<p class="muted">あなたは ' + teamChip(ev.id, myKey, true) + ' チームです（黄色の枠）</p>' : '') + '</div>';
 
-    if (isTour) {
-      html += '<div class="card"><h3><i class="fa-solid fa-trophy"></i>トーナメント表</h3>' + bracketHtml(ev.id, myKey) + '</div>';
-    } else {
-      const st = standings(ev.id);
-      const top = st.filter(s => s.p > 0);
-      if (top.length) {
-        const pod = r => st.find(s => s.rank === r);
-        const p = (r, cls, icon) => { const s = pod(r); return '<div class="podium ' + cls + '"><div class="pn">' + (s ? teamChip(ev.id, s.key) : '-') + '</div>' + icon + '<br>' + r + '位</div>'; };
-        html += '<div class="card"><h3><i class="fa-solid fa-medal"></i>表彰台</h3><div class="podium-wrapper">' + p(2, 'rank-2', '🥈') + p(1, 'rank-1', '👑') + p(3, 'rank-3', '🥉') + '</div></div>';
+    stages.forEach(st => {
+      const ms = st.matches;
+      const pre = multi ? '<span class="stage-no">第' + st.stage + '部</span>' : '';
+      if (st.type === 'tournament') {
+        html += '<div class="card"><h3><i class="fa-solid fa-trophy"></i>' + pre + 'トーナメント表</h3>' + bracketHtml(ev.id, myKey, ms) + '</div>';
+      } else {
+        const sd = standings(ev.id, ms);
+        if (sd.some(x => x.p > 0)) {
+          const pod = r => sd.find(x => x.rank === r);
+          const p = (r, cls, icon) => { const x = pod(r); return '<div class="podium ' + cls + '"><div class="pn">' + (x ? teamChip(ev.id, x.key) : '-') + '</div>' + icon + '<br>' + r + '位</div>'; };
+          html += '<div class="card"><h3><i class="fa-solid fa-medal"></i>' + pre + '表彰台</h3><div class="podium-wrapper">' + p(2, 'rank-2', '🥈') + p(1, 'rank-1', '👑') + p(3, 'rank-3', '🥉') + '</div></div>';
+        }
+        html += '<div class="card"><h3><i class="fa-solid fa-chart-simple"></i>' + pre + '順位表</h3><div class="scroll-x"><table><thead><tr><th>順</th><th>チーム</th><th>試</th><th>勝</th><th>分</th><th>負</th><th>得</th><th>失</th><th>差</th><th>点</th></tr></thead><tbody>' +
+          sd.map(x => '<tr class="' + (x.key === myKey ? 'mine' : '') + '"><td>' + x.rank + '</td><td>' + teamChip(ev.id, x.key) + '</td><td>' + x.p + '</td><td>' + x.w + '</td><td>' + x.d + '</td><td>' + x.l +
+            '</td><td>' + x.gf + '</td><td>' + x.ga + '</td><td>' + (x.gf - x.ga > 0 ? '+' : '') + (x.gf - x.ga) + '</td><td><b>' + x.pts + '</b></td></tr>').join('') +
+          '</tbody></table></div></div>';
+        html += '<div class="card"><h3><i class="fa-solid fa-table-cells"></i>' + pre + 'リーグ戦表</h3>' + crossTable(ev.id, myKey, ms) + '</div>';
       }
-      html += '<div class="card"><h3><i class="fa-solid fa-chart-simple"></i>順位表</h3><div class="scroll-x"><table><thead><tr><th>順</th><th>チーム</th><th>試</th><th>勝</th><th>分</th><th>負</th><th>得</th><th>失</th><th>差</th><th>点</th></tr></thead><tbody>' +
-        st.map(s => '<tr class="' + (s.key === myKey ? 'mine' : '') + '"><td>' + s.rank + '</td><td>' + teamChip(ev.id, s.key) + '</td><td>' + s.p + '</td><td>' + s.w + '</td><td>' + s.d + '</td><td>' + s.l +
-          '</td><td>' + s.gf + '</td><td>' + s.ga + '</td><td>' + (s.gf - s.ga > 0 ? '+' : '') + (s.gf - s.ga) + '</td><td><b>' + s.pts + '</b></td></tr>').join('') +
-        '</tbody></table></div></div>';
-      html += '<div class="card"><h3><i class="fa-solid fa-table-cells"></i>リーグ戦表</h3>' + crossTable(ev.id, myKey) + '</div>';
-    }
-    html += '<div class="card"><h3><i class="fa-solid fa-futbol"></i>試合一覧</h3>' + ms.map((m, i) => '<div class="muted" style="margin-top:6px">第' + (i + 1) + '試合' + (isTour ? '　' + roundName(m.round, maxRound(ev.id)) : '') + '</div>' + matchRow(m, myKey)).join('') + '</div>';
+      const max = maxRoundOf(ms);
+      html += '<div class="card"><h3><i class="fa-solid fa-futbol"></i>' + pre + '試合一覧</h3>' + ms.map((m, i) => '<div class="muted" style="margin-top:6px">第' + (i + 1) + '試合' +
+        (st.type === 'tournament' ? '　' + roundName(m.round, max) : '') + (m.status === 'live' ? '<span class="badge live">試合中</span>' : '') + '</div>' + matchRow(m, myKey)).join('') + '</div>';
+    });
     return html;
   }
 
   /** 星取表：行のチームから見た結果。2周リーグなら複数スコアを並べる */
-  function crossTable(eid, myKey) {
+  function crossTable(eid, myKey, list) {
     const keys = teamsOf(eid).map(t => t.key);
-    const ms = matchesOf(eid).filter(m => m.type === 'league');
+    const ms = (list || matchesOf(eid)).filter(m => m.type === 'league');
     const cell = (a, b) => {
       if (a === b) return '<td class="self"></td>';
       const res = ms.filter(m => (m.home === a && m.away === b) || (m.home === b && m.away === a)).map(m => {
@@ -718,16 +812,15 @@
       '</tbody></table></div><p class="muted">○勝ち ●負け △引き分け（行のチームから見た結果）</p>';
   }
 
-  const maxRound = eid => Math.max.apply(null, matchesOf(eid).map(m => m.round).concat([1]));
   function roundName(r, max) {
     if (r === max) return '決勝';
     if (r === max - 1) return '準決勝';
     return r + '回戦';
   }
 
-  function bracketHtml(eid, myKey) {
-    const ms = matchesOf(eid);
-    const max = maxRound(eid);
+  function bracketHtml(eid, myKey, list) {
+    const ms = list || matchesOf(eid);
+    const max = maxRoundOf(ms);
     let html = '<div class="bracket">';
     for (let r = 1; r <= max; r++) {
       const col = ms.filter(m => m.round === r);
@@ -814,8 +907,10 @@
     // チーム分け
     const ts = teamsOf(ev.id);
     html += '<div class="card"><h3><i class="fa-solid fa-shirt"></i>チーム分け' + (ts.length ? publishBadge(ev) : '') + '</h3>' +
-      '<div class="row"><div>チーム数</div><input id="team-count" type="number" min="2" max="8" value="' + (ts.length || 3) + '" style="flex:0 0 70px"><button class="btn" onclick="App.makeTeams(\'' + ev.id + '\')">チーム分け実行</button></div>' +
-      '<p class="muted">男女比・人数 → 熟練度 → 年齢 → 過去に同じチームになった回数 の順にバランスを取ります。やり直すと対戦表も作り直しになります。</p>';
+      '<div class="row"><div>チーム数</div><input id="team-count" type="number" min="2" max="8" value="' + (ts.length || 3) + '" style="flex:0 0 70px" oninput="App.checkTeamCount(' + yes.length + ')">' +
+      '<button class="btn" id="team-btn" onclick="App.makeTeams(\'' + ev.id + '\')"' + (teamCountError(yes.length, ts.length || 3) ? ' disabled' : '') + '>チーム分け実行</button></div>' +
+      '<div id="tc-err" class="err-text">' + teamCountError(yes.length, ts.length || 3) + '</div>' +
+      '<p class="muted">男女比・人数 → 熟練度 → 年齢 → 過去に同じチームになった回数 の順にバランスを取ります。やり直すと試合の設定も最初からになります。</p>';
     if (ts.length) {
       html += teamsGrid(ev.id) + '<details><summary class="muted clickable">メンバーを手動で移動する</summary>' +
         ts.map(t => t.members.map(id => '<div class="list-item">' + nameTag(id) + '<select style="width:110px" onchange="App.moveMember(\'' + ev.id + '\',\'' + id + '\',this.value)">' +
@@ -826,18 +921,17 @@
     }
     html += '</div>';
 
-    // 対戦表と結果入力
-    if (ts.length >= 2) {
-      const ms = matchesOf(ev.id);
-      html += '<div class="card"><h3><i class="fa-solid fa-futbol"></i>対戦表・結果入力</h3>' +
-        '<div class="row"><select id="mf-format"><option value="league"' + (ev.format !== 'tournament' ? ' selected' : '') + '>リーグ戦</option><option value="tournament"' + (ev.format === 'tournament' ? ' selected' : '') + '>トーナメント</option></select>' +
-        '<select id="mf-rounds"><option value="1">1周</option><option value="2">2周</option><option value="3">3周</option></select></div>' +
-        '<div class="spacer"></div><button class="btn sub" onclick="App.makeMatches(\'' + ev.id + '\')">' + (ms.length ? '対戦表を作り直す' : '対戦表をつくる') + '</button>' +
-        '<p class="muted">周回数はリーグ戦のときだけ使います。スコアは入力欄から離れると自動保存されます。</p>' +
-        ms.map((m, i) => adminMatchRow(m, i)).join('') + '</div>';
-    }
+    // 試合の設定（リーグ戦／トーナメントを選ぶ → 結果入力 → 途中で切り替え）
+    if (ts.length >= 2) html += adminMatchesCard(ev);
     if (ts.length) html += publishCard(ev);
     return html;
+  }
+
+  /** チーム数のチェック（参加者よりチームが多いとチーム分けできない） */
+  function teamCountError(people, n) {
+    if (!(n >= 2 && n <= 8)) return 'チーム数は2〜8にしてください';
+    if (people < n) return '参加者（' + people + '人）がチーム数（' + n + '）より少ないため、チーム分けできません';
+    return '';
   }
 
   const isPublished = ev => !!ev.published_at;
@@ -851,7 +945,7 @@
     if (isPublished(ev)) {
       return '<div class="card publish-card done"><div class="pub-icon"><i class="fa-solid fa-circle-check"></i></div>' +
         '<div class="pub-title">配信済み</div><div class="muted">' + esc(ev.published_at.replace('T', ' ').slice(5, 16).replace('-', '/')) + ' に配信。みんなのマイページにチーム・ビブス・試合が表示されています。</div>' +
-        '<p class="muted">チーム分けのやり直し・メンバー移動・対戦表の作り直しをすると、自動で下書きに戻ります（スコアや得点者の入力はそのまま反映されます）。</p>' +
+        '<p class="muted">チーム分けのやり直し・メンバー移動をすると、自動で下書きに戻ります。試合の設定・切り替えやスコア・得点者の入力はそのまま反映されます。</p>' +
         '<button class="linkish" onclick="App.publish(\'' + ev.id + '\',false)">配信を取り下げる</button></div>';
     }
     const check = (ok, text) => '<li class="' + (ok ? 'ok' : 'ng') + '"><i class="fa-solid ' + (ok ? 'fa-check' : 'fa-triangle-exclamation') + '"></i>' + text + '</li>';
@@ -860,7 +954,7 @@
       '<ul class="pub-check">' +
       check(true, ts.length + 'チーム・' + people + '人（' + ts.map(t => t.key + '：' + esc(t.bib || '色なし')).join('／') + '）') +
       check(unassigned === 0, unassigned ? 'チームに入っていない参加者が ' + unassigned + '人 います' : '参加者は全員どこかのチームに入っています') +
-      check(ms.length > 0, ms.length ? '対戦表 ' + ms.length + '試合（' + (ev.format === 'tournament' ? 'トーナメント' : 'リーグ戦') + '）' : '対戦表はまだです（チームだけ先に配信もできます）') +
+      check(ms.length > 0, ms.length ? '対戦表 ' + ms.length + '試合（' + stagesOf(ev.id).map(st => FORMAT_LABEL[st.type]).join('→') + '）' : '試合の設定はまだです（チームだけ先に配信もできます）') +
       '</ul><button class="btn ok big-btn" onclick="App.publish(\'' + ev.id + '\',true)"><i class="fa-solid fa-paper-plane"></i> OK！みんなに配信する</button></div>';
   }
 
@@ -876,11 +970,52 @@
            : '<span></span><span></span>') + '</div>';
   }
 
+  /**
+   * 試合の設定カード。
+   *  ・まだ形式を選んでいない部 → 「リーグ戦」「トーナメント」を選ぶ画面
+   *  ・進行中の部 → 試合ごとに 開始／終了・スコア入力、いちばん下に「◯◯をやめて新しく試合を設定する」
+   *  ・終わった部 → たたんで表示（あとからスコアの修正もできる）
+   */
+  function adminMatchesCard(ev) {
+    const stages = stagesOf(ev.id);
+    const cur = ev.stage;
+    const now = stages.find(st => st.stage === cur);
+    const multi = stages.length > 1 || cur > 1;
+    let h = '<div class="card"><h3><i class="fa-solid fa-futbol"></i>試合の設定・結果入力</h3>';
+    stages.filter(st => st.stage !== cur || !ev.format).forEach(st => {
+      h += '<details class="stage-past"><summary>' + stageTitle(st, true) + '<span class="badge gray">終了・' + st.matches.length + '試合</span></summary>' +
+        st.matches.map((m, i) => adminMatchRow(m, i)).join('') + '</details>';
+    });
+    if (!ev.format || !now) {
+      h += '<div class="stage-label">' + (multi ? '第' + cur + '部の試合を設定' : '試合の形式を選んでください') + '</div>' +
+        '<div class="format-pick">' +
+        '<div class="fp"><div class="fp-t"><i class="fa-solid fa-table-cells"></i> リーグ戦</div><div class="muted">総当たりで順位を決めます</div>' +
+        '<select id="mf-rounds"><option value="1">1周</option><option value="2">2周</option><option value="3">3周</option></select>' +
+        '<button class="btn" onclick="App.makeMatches(\'' + ev.id + '\',\'league\')">リーグ戦で始める</button></div>' +
+        '<div class="fp"><div class="fp-t"><i class="fa-solid fa-trophy"></i> トーナメント</div><div class="muted">勝ち抜き戦（組み合わせはくじ引き）</div>' +
+        '<button class="btn" onclick="App.makeMatches(\'' + ev.id + '\',\'tournament\')">トーナメントで始める</button></div></div>';
+    } else {
+      const label = FORMAT_LABEL[ev.format];
+      h += '<div class="stage-label">' + (multi ? '第' + cur + '部　' : '') + label + '<span class="badge ok">進行中</span></div>' +
+        '<p class="muted">「試合開始」を押すと、みんなのマイページに「試合中」として表示されます。スコアは入力欄から離れると自動保存されます。</p>' +
+        now.matches.map((m, i) => adminMatchRow(m, i)).join('') +
+        '<div class="spacer"></div><button class="btn sub" onclick="App.endStage(\'' + ev.id + '\')"><i class="fa-solid fa-arrows-rotate"></i> ' + label + 'をやめて新しく試合を設定する</button>' +
+        '<div class="center"><button class="linkish" onclick="App.remakeMatches(\'' + ev.id + '\')">同じ' + label + 'で組み合わせを作り直す</button></div>';
+    }
+    return h + '</div>';
+  }
+
   function adminMatchRow(m, i) {
     const tour = m.type === 'tournament';
     const v = x => x === null ? '' : x;
     const disabled = !m.home || !m.away ? ' disabled' : '';
-    return '<div class="admin-match"><div class="muted">第' + (i + 1) + '試合' + (tour ? '　' + roundName(m.round, maxRound(m.event_id)) : '') + '</div>' +
+    const ready = m.home && m.away;
+    const stBtns = !ready ? '' : m.status === 'live'
+      ? '<span class="badge live">試合中</span><button class="btn ok sm" onclick="App.matchStatus(\'' + m.id + '\',\'done\')">試合終了</button>'
+      : m.status === 'done'
+        ? '<span class="badge gray">終了</span><button class="linkish" style="margin:0" onclick="App.matchStatus(\'' + m.id + '\',\'\')">戻す</button>'
+        : '<button class="btn sm" onclick="App.matchStatus(\'' + m.id + '\',\'live\')">試合開始</button>';
+    return '<div class="admin-match' + (m.status === 'live' ? ' live' : '') + '"><div class="am-head"><span class="muted">第' + (i + 1) + '試合' + (tour ? '　' + roundName(m.round, maxRoundOf(sameStage(m))) : '') + '</span><span class="am-st">' + stBtns + '</span></div>' +
       '<div class="line">' + teamChip(m.event_id, m.home) +
       '<input class="score-in" type="number" inputmode="numeric" min="0" id="hs-' + m.id + '" value="' + v(m.home_score) + '" onchange="App.saveScore(\'' + m.id + '\')"' + disabled + '>' +
       '<span>-</span><input class="score-in" type="number" inputmode="numeric" min="0" id="as-' + m.id + '" value="' + v(m.away_score) + '" onchange="App.saveScore(\'' + m.id + '\')"' + disabled + '>' +
@@ -1177,7 +1312,14 @@
     setAttendance(eid, mid, status) { act('setAttendance', { event_id: eid, member_id: mid, status: status }); },
     setFee(aid, fee) { act('setPayment', { attendance_id: aid, fee: fee }, '参加費を変更しました'); },
     setPaid(aid, paid) { act('setPayment', { attendance_id: aid, paid: paid }, paid ? '支払済にしました' : '未払いに戻しました'); },
+    checkTeamCount(people) {
+      const err = teamCountError(people, parseInt(val('team-count'), 10));
+      document.getElementById('tc-err').textContent = err;
+      document.getElementById('team-btn').disabled = !!err;
+    },
     makeTeams(eid) {
+      const err = teamCountError(attendeesOf(eid).length, parseInt(val('team-count'), 10));
+      if (err) { alert(err); return; }
       const pub = isPublished(eventOf(eid)) ? '\n※配信済みの内容は下書きに戻り、みんなのマイページから一旦消えます。' : '';
       if (teamsOf(eid).length && !confirm('チーム分けをやり直します。対戦表と入力済みのスコアも消えます。よろしいですか？' + pub)) return;
       act('makeTeams', { event_id: eid, team_count: val('team-count') }, 'チーム分けしました！');
@@ -1194,10 +1336,27 @@
         : '配信を取り下げます。みんなのマイページからチーム・試合情報が消えます。よろしいですか？';
       if (confirm(msg)) act('publishTeams', { event_id: eid, publish: on }, on ? '配信しました！' : '取り下げました');
     },
-    makeMatches(eid) {
-      const pub = isPublished(eventOf(eid)) ? '\n※配信済みの内容は下書きに戻ります。' : '';
-      if (matchesOf(eid).length && !confirm('対戦表を作り直します。入力済みのスコアは消えます。よろしいですか？' + pub)) return;
-      act('makeMatches', { event_id: eid, format: val('mf-format'), rounds: val('mf-rounds') }, '対戦表をつくりました');
+    makeMatches(eid, format) {
+      act('makeMatches', { event_id: eid, format: format, rounds: format === 'league' ? (val('mf-rounds') || 1) : 1 }, FORMAT_LABEL[format] + 'の対戦表をつくりました');
+    },
+    remakeMatches(eid) {
+      const ev = eventOf(eid);
+      const cur = stagesOf(eid).find(st => st.stage === ev.stage);
+      if (!cur || !confirm('いまの' + FORMAT_LABEL[ev.format] + 'の組み合わせを作り直します。この' + FORMAT_LABEL[ev.format] + 'で入力したスコア・得点者は消えます。よろしいですか？')) return;
+      act('makeMatches', { event_id: eid, format: ev.format, rounds: ev.format === 'league' ? maxRoundOf(cur.matches) : 1 }, '組み合わせを作り直しました');
+    },
+    endStage(eid) {
+      const label = FORMAT_LABEL[eventOf(eid).format] || '試合';
+      if (!confirm(label + 'をやめて、新しく試合を設定しますか？\n終わった試合の結果は記録に残り、まだやっていない試合は消えます。')) return;
+      act('endStage', { event_id: eid }, 'リーグ戦かトーナメントかを選んでください');
+    },
+    matchStatus(mid, st) {
+      act('setMatchStatus', { match_id: mid, status: st }, st === 'live' ? '試合開始！みんなのマイページに表示されます' : st === 'done' ? '試合終了にしました' : '戻しました');
+    },
+    ackTeam(eid) { setAcked(eventOf(eid), true); render(); window.scrollTo(0, 0); },
+    unackTeam(eid) { setAcked(eventOf(eid), false); render(); window.scrollTo(0, 0); },
+    async refresh() {
+      try { S.data = await api('bootstrap'); render(); toast('最新の状態にしました'); } catch (e) { alert(e.message); }
     },
     saveScore(mid) {
       act('saveScore', { match_id: mid, home_score: val('hs-' + mid), away_score: val('as-' + mid), home_pk: val('hp-' + mid), away_pk: val('ap-' + mid) }, 'スコアを保存しました');
@@ -1273,5 +1432,17 @@
     }
   }
   document.addEventListener('visibilitychange', () => { if (!document.hidden) checkDayChange(); });
+
+  // 当日、チーム発表後のマイページを開いている間は30秒ごとに自動で更新（試合中のスコアを追いかけるため）
+  setInterval(async () => {
+    if (document.hidden || !S.token || !S.data || S.page !== 'home' || S.homeView === 'settings' || S.avatarEdit) return;
+    const ev = D().events.find(e => e.date === todayStr());
+    const mine = ev && myAttendance(ev.id);
+    if (!ev || !isPublished(ev) || !mine || mine.status !== 'yes') return;
+    try {
+      const data = await api('bootstrap', {}, true);
+      if (S.page === 'home' && S.homeView !== 'settings' && !S.avatarEdit) { S.data = data; render(); }
+    } catch (e) { /* 通信できなければ次の機会に */ }
+  }, 30000);
   window.addEventListener('focus', checkDayChange);
 })();

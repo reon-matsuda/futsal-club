@@ -19,11 +19,13 @@ const SCHEMA = {
   Members:    ['id', 'name', 'pass_hash', 'salt', 'gender', 'level', 'title', 'role', 'active', 'created_at', 'birth_year', 'avatar', 'title_pending', 'not_first', 'referrer_id'],
   Sessions:   ['token', 'member_id', 'expires_at'],
   // published_at：チーム・対戦表をメンバーに配信した日時（空＝下書き。管理者にしか見えない）
-  Events:     ['id', 'date', 'start_time', 'place', 'fee_default', 'status', 'format', 'note', 'created_at', 'published_at'],
+  // stage：その日の何部目の試合か（リーグ→トーナメント→… と切り替えるたびに増える）。format はいまの部の形式（空＝まだ選んでいない）
+  Events:     ['id', 'date', 'start_time', 'place', 'fee_default', 'status', 'format', 'note', 'created_at', 'published_at', 'stage'],
   Attendance: ['id', 'event_id', 'member_id', 'status', 'fee', 'paid', 'paid_at', 'updated_at', 'fee_note'],
   Teams:      ['event_id', 'team_key', 'bib_color', 'member_id'],
   Matches:    ['id', 'event_id', 'type', 'round', 'slot', 'home', 'away', 'home_score', 'away_score',
-               'home_pk', 'away_pk', 'youtube_url', 'next_match_id', 'next_side', 'updated_at'],
+               'home_pk', 'away_pk', 'youtube_url', 'next_match_id', 'next_side', 'updated_at',
+               'stage', 'status'], // status：''＝これから／'live'＝試合中／'done'＝終了
   // アプリ導入前のチーム分け実績（KUMIWAKEなど）。相性ランキングとチーム分けの重複回避にだけ使う
   TeamHistory: ['id', 'date', 'session', 'team', 'member_id', 'source'],
   Goals:      ['id', 'event_id', 'match_id', 'member_id', 'team_key', 'created_at'], // 1行＝1ゴール
@@ -122,6 +124,8 @@ const API = {
   publishTeams: req => publishTeams_(req),
   moveMember: req => moveMember_(req),
   makeMatches: req => makeMatches_(req),
+  endStage: req => endStage_(req),
+  setMatchStatus: req => setMatchStatus_(req),
   saveScore: req => saveScore_(req),
   addGoal: req => addGoal_(req),
   setYoutube: req => setYoutube_(req),
@@ -534,6 +538,7 @@ function buildData_(me) {
     round: Number(m.round) || 1, slot: Number(m.slot) || 0,
     home_score: num_(m.home_score), away_score: num_(m.away_score),
     home_pk: num_(m.home_pk), away_pk: num_(m.away_pk),
+    stage: Number(m.stage) || 1, status: m.status || '',
   }));
   return {
     me: { id: me.id, name: me.name, gender: me.gender, title: me.title, role: me.role, isAdmin: admin,
@@ -542,7 +547,7 @@ function buildData_(me) {
           not_first: bool_(me.not_first), referrer_id: me.referrer_id || '',
           referred: readAll_('Members').filter(m => m.referrer_id === me.id).map(m => m.id) },
     members: members,
-    events: events.map(e => Object.assign(strip_(e), { fee_default: num_(e.fee_default) })),
+    events: events.map(e => Object.assign(strip_(e), { fee_default: num_(e.fee_default), stage: Number(e.stage) || 1 })),
     attendance: attendance,
     teams: readAll_('Teams').filter(visible).map(strip_),
     matches: matches,
@@ -720,7 +725,7 @@ function makeTeams_(req) {
     .map(a => members.find(m => m.id === a.member_id))
     .filter(Boolean)
     .map(m => ({ id: m.id, gender: m.gender, level: Number(m.level) || LEVEL_DEFAULT, age: ageOf_(m.birth_year) }));
-  if (players.length < n) throw new Error('参加者がチーム数より少ないです（参加 ' + players.length + '人）');
+  if (players.length < n) throw new Error('参加者（' + players.length + '人）がチーム数（' + n + '）より少ないです');
 
   // 年齢が未登録の人は、参加者の平均年齢として扱う（チームの年齢バランス計算に使うだけ）
   const known = players.filter(p => p.age !== null);
@@ -739,7 +744,7 @@ function makeTeams_(req) {
   deleteWhere_('Matches', m => m.event_id === ev.id); // チームが変わったので対戦表も作り直し
   deleteWhere_('Goals', g => g.event_id === ev.id);
   appendMany_('Teams', rows);
-  update_('Events', ev._row, { format: '', published_at: '' }); // 中身が変わったので下書きに戻す
+  update_('Events', ev._row, { format: '', stage: 1, published_at: '' }); // 中身が変わったので下書きに戻す・試合設定も最初から
   return buildData_(me);
 }
 
@@ -874,20 +879,67 @@ function moveMember_(req) {
 // =====================================================================
 //  対戦表（リーグ戦／トーナメント）
 // =====================================================================
+/**
+ * いまの部（stage）の試合を「リーグ戦」か「トーナメント」で作る。
+ * 同じ部の対戦表がすでにあれば作り直す（前の部の試合はそのまま残る）
+ */
 function makeMatches_(req) {
   const me = auth_(req, 'admin');
   const ev = getEvent_(req.event_id);
   const keys = Array.from(new Set(readAll_('Teams').filter(t => t.event_id === ev.id).map(t => t.team_key))).sort();
   if (keys.length < 2) throw new Error('先にチーム分けをしてください');
-  const format = req.format === 'tournament' ? 'tournament' : 'league';
+  if (req.format !== 'league' && req.format !== 'tournament') throw new Error('リーグ戦かトーナメントかを選んでください');
+  const format = req.format;
+  const stage = Number(ev.stage) || 1;
   const rows = format === 'league'
     ? buildLeague(keys, Math.max(1, parseInt(req.rounds, 10) || 1))
     : buildTournament(shuffle_(keys.slice()));
-  rows.forEach(r => { r.event_id = ev.id; r.updated_at = now_(); });
-  deleteWhere_('Matches', m => m.event_id === ev.id);
-  deleteWhere_('Goals', g => g.event_id === ev.id);
+  rows.forEach(r => { r.event_id = ev.id; r.stage = stage; r.status = ''; r.updated_at = now_(); });
+  const old = new Set(readAll_('Matches').filter(m => m.event_id === ev.id && (Number(m.stage) || 1) === stage).map(m => m.id));
+  deleteWhere_('Goals', g => old.has(g.match_id));
+  deleteWhere_('Matches', m => old.has(m.id));
   appendMany_('Matches', rows);
-  update_('Events', ev._row, { format: format, published_at: '' }); // 対戦表が変わったので下書きに戻す
+  // 配信済みならそのまま見えるようにする（チームは変わっていないので、試合の追加・切り替えは確認なしで反映）
+  update_('Events', ev._row, { format: format, stage: stage });
+  return buildData_(me);
+}
+
+/**
+ * 「リーグ（トーナメント）をやめて新しく試合を設定する」。
+ * 終わった試合は記録として残し、まだやっていない試合は消して、次の部の形式選びに戻る
+ */
+function endStage_(req) {
+  const me = auth_(req, 'admin');
+  const ev = getEvent_(req.event_id);
+  const stage = Number(ev.stage) || 1;
+  const goals = readAll_('Goals');
+  const ms = readAll_('Matches').filter(m => m.event_id === ev.id && (Number(m.stage) || 1) === stage);
+  const played = m => num_(m.home_score) !== null || num_(m.away_score) !== null || m.status === 'live' || m.status === 'done' ||
+    goals.some(g => g.match_id === m.id);
+  const keep = new Set(ms.filter(played).map(m => m.id));
+  const drop = new Set(ms.filter(m => !keep.has(m.id)).map(m => m.id));
+  deleteWhere_('Matches', m => drop.has(m.id));
+  readAll_('Matches').filter(m => keep.has(m.id) && m.status !== 'done').forEach(m => update_('Matches', m._row, { status: 'done' }));
+  // 1試合もやっていなければ同じ部をやり直し、やっていれば次の部へ
+  update_('Events', ev._row, { format: '', stage: keep.size ? stage + 1 : stage });
+  return buildData_(me);
+}
+
+/** 試合の進行：'live'＝試合開始、'done'＝試合終了、''＝これからに戻す */
+function setMatchStatus_(req) {
+  const me = auth_(req, 'admin');
+  const all = readAll_('Matches');
+  const m = all.find(x => x.id === req.match_id);
+  if (!m) throw new Error('試合が見つかりません');
+  const st = ['live', 'done'].includes(req.status) ? req.status : '';
+  if (st === 'live') {
+    if (!m.home || !m.away) throw new Error('対戦チームが決まっていません');
+    // コートは1面の想定：ほかに試合中のものがあれば終わらせる（スコア未入力なら「これから」に戻す）
+    all.filter(x => x.event_id === m.event_id && x.id !== m.id && x.status === 'live').forEach(x => {
+      update_('Matches', x._row, { status: num_(x.home_score) !== null && num_(x.away_score) !== null ? 'done' : '' });
+    });
+  }
+  update_('Matches', m._row, { status: st, updated_at: now_() });
   return buildData_(me);
 }
 
