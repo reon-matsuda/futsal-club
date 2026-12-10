@@ -145,6 +145,7 @@
           render();
         } catch (e) {
           Push.failed = true;
+          Push.lastError = '準備：' + e.message;
           console.warn('OneSignal init failed', e);
         }
       });
@@ -175,20 +176,54 @@
       if (Notification.permission === 'denied') return 'denied';
       return Push.os.User.PushSubscription.optedIn ? 'on' : 'off';
     },
+    /**
+     * 「通知を受け取る」：
+     *  1) ブラウザの許可画面を直接出す（ボタンを押した操作の中で呼ぶ必要がある）
+     *  2) 許可されたら OneSignal に登録 → 登録番号（subscription id）が付くまで待って確認
+     *  途中で止まったら、理由と対処法を必ず表示する（何も起きないように見えるのを防ぐ）
+     */
     async enable() {
-      if (!Push.os) return;
+      if (!Push.os) { alert('通知の準備がまだできていません。数秒待ってからもう一度押してください。'); return; }
+      toast('通知の許可を確認しています…');
+      let perm = Notification.permission;
       try {
-        // 通知の許可はボタンを押した操作の中で聞く必要がある（特に iPhone）
-        await Push.os.Notifications.requestPermission();
-        if (Notification.permission === 'granted') {
-          await Push.os.User.PushSubscription.optIn();
-          Push.link();
+        if (perm === 'default') perm = await Notification.requestPermission();
+      } catch (e) { Push.lastError = '許可の確認：' + e.message; }
+      if (perm === 'denied') {
+        alert('通知がブロックされています。\nChromeのアドレスバー左のマーク →「権限」（または「サイトの設定」）→「通知」を「許可」にしてから、もう一度押してください。');
+        render(); return;
+      }
+      if (perm !== 'granted') {
+        alert('許可の画面が表示されませんでした。\nChromeのアドレスバーに小さなベルのマークが出ていたら、それをタップして「許可」を選んでください。\n出ていない場合は、アドレスバー左のマーク →「権限」→「通知」を「許可」にしてから、もう一度押してください。');
+        render(); return;
+      }
+      try {
+        await Push.os.User.PushSubscription.optIn();
+        Push.link();
+        // 登録番号が付くまで最大10秒待つ
+        for (let i = 0; i < 20 && !Push.os.User.PushSubscription.id; i++) await new Promise(r => setTimeout(r, 500));
+        if (Push.os.User.PushSubscription.id && Push.os.User.PushSubscription.optedIn) {
           toast('通知をオンにしました🔔');
-        } else if (Notification.permission === 'denied') {
-          alert('通知がブロックされています。端末（ブラウザ）の設定から、このサイトの通知を許可してください。');
+        } else {
+          Push.lastError = '登録番号が付きませんでした';
+          alert('通知の許可はできましたが、登録が終わりませんでした。\n通信状況を確認して、ページを再読み込みしてからもう一度押してください。\n（設定画面の「診断情報」を管理者に伝えてください）');
         }
-      } catch (e) { alert('通知をオンにできませんでした：' + e.message); }
+      } catch (e) {
+        Push.lastError = '登録：' + e.message;
+        alert('通知の登録に失敗しました：' + e.message);
+      }
       render();
+    },
+    /** トラブル時に見る情報（どこで止まっているか） */
+    diag() {
+      const o = Push.os;
+      return [
+        '許可：' + ('Notification' in window ? Notification.permission : '非対応'),
+        '準備：' + (o ? 'OK' : Push.failed ? '失敗' : '準備中'),
+        '受け取る設定：' + (o ? (o.User.PushSubscription.optedIn ? 'オン' : 'オフ') : '-'),
+        '登録番号：' + (o && o.User.PushSubscription.id ? 'あり' : 'なし'),
+        'ホーム画面から起動：' + (Push.isStandalone() ? 'はい' : 'いいえ'),
+      ].concat(Push.lastError ? ['エラー：' + Push.lastError] : []).join(' ／ ');
     },
     async disable() {
       if (!Push.os) return;
@@ -225,7 +260,8 @@
       body = '<p class="muted">このブラウザは通知に対応していません。Android は Chrome、iPhone は Safari で開いてください。</p>';
     }
     const later = inSettings || st === 'denied' ? '' : '<div class="center"><button class="linkish" onclick="App.pushLater()">あとで</button></div>';
-    return '<div class="card push-card">' + head + body + later + '</div>';
+    const diag = inSettings ? '<details class="diag"><summary class="muted clickable">診断情報</summary><div class="muted">' + esc(Push.diag()) + '</div></details>' : '';
+    return '<div class="card push-card">' + head + body + later + diag + '</div>';
   }
   const LATER_KEY = 'futsal_push_later';
   function localLater() {

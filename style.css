@@ -426,3 +426,4 @@ details.sc { margin-top: 8px; }
 .push-card { border: 1.5px dashed var(--coral); }
 .push-card p { margin: 4px 0 10px; font-size: 14px; }
 .howto { margin: 0 0 10px; padding-left: 20px; font-size: 14px; line-height: 1.8; }
+.diag { margin-top: 8px; font-size: 12px; }
