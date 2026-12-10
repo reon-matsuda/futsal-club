@@ -315,13 +315,15 @@ function register_(req) {
   const salt = Utilities.getUuid();
   let memberId;
 
+  const hasOwner = members.some(m => m.role === 'owner');
   if (existing) {
-    // 旧データから取り込んだ「アカウント未作成」のメンバーなら、そのまま引き継げる
+    // 旧データから取り込んだ「アカウント未作成」のメンバーなら、そのまま引き継げる。
+    // まだオーナーがいなければ、引き継いだ人をオーナーにする（旧データ取り込み後の最初の登録者）
+    const becomeOwner = !hasOwner;
     update_('Members', existing._row, Object.assign({ pass_hash: hash_(pw, salt), salt: salt, active: true }, prof,
-      titlePatch_(prof.title, existing.title)));
+      becomeOwner ? { title: prof.title, title_pending: '', role: 'owner' } : titlePatch_(prof.title, existing.title)));
     memberId = existing.id;
   } else {
-    const hasOwner = members.some(m => m.role === 'owner');
     memberId = newId_('M');
     append_('Members', {
       id: memberId, name: name, pass_hash: hash_(pw, salt), salt: salt, gender: prof.gender,
