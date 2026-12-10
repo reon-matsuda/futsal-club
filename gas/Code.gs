@@ -1,0 +1,1162 @@
+/**
+ * ロハス フットサル部 管理アプリ ― バックエンド（Google Apps Script）
+ *
+ * 構成：
+ *   GitHub Pages（画面） ──fetch(POST)──▶ このGAS（API） ──▶ スプレッドシート（DB）
+ *
+ * 画面側からは {action: 'xxx', token: '...', ...} というJSONが届き、
+ * API表（API オブジェクト）から対応する関数を呼び出して JSON を返します。
+ */
+
+// ===== 設定 =====
+// 旧シートのID・メンバー名入りの実績データは PrivateData.gs にあります（GitHubには上げないファイル）
+const SESSION_DAYS = 180;       // ログイン状態を保つ日数
+const TZ = 'Asia/Tokyo';
+
+// ===== シート定義（1行目が見出し。列を増やすときはここに追記するだけ） =====
+const SCHEMA = {
+  // level＝熟練度(1〜5)  birth_year＝生まれ年（年齢は毎年変わるので生まれ年で保存し、表示や計算のときに年齢へ換算）
+  Members:    ['id', 'name', 'pass_hash', 'salt', 'gender', 'level', 'title', 'role', 'active', 'created_at', 'birth_year', 'avatar', 'title_pending'],
+  Sessions:   ['token', 'member_id', 'expires_at'],
+  // published_at：チーム・対戦表をメンバーに配信した日時（空＝下書き。管理者にしか見えない）
+  Events:     ['id', 'date', 'start_time', 'place', 'fee_default', 'status', 'format', 'note', 'created_at', 'published_at'],
+  Attendance: ['id', 'event_id', 'member_id', 'status', 'fee', 'paid', 'paid_at', 'updated_at'],
+  Teams:      ['event_id', 'team_key', 'bib_color', 'member_id'],
+  Matches:    ['id', 'event_id', 'type', 'round', 'slot', 'home', 'away', 'home_score', 'away_score',
+               'home_pk', 'away_pk', 'youtube_url', 'next_match_id', 'next_side', 'updated_at'],
+  // アプリ導入前のチーム分け実績（KUMIWAKEなど）。相性ランキングとチーム分けの重複回避にだけ使う
+  TeamHistory: ['id', 'date', 'session', 'team', 'member_id', 'source'],
+  Goals:      ['id', 'event_id', 'match_id', 'member_id', 'team_key', 'created_at'], // 1行＝1ゴール
+  Ledger:     ['id', 'date', 'kind', 'category', 'amount', 'note', 'created_at'],
+  Titles:     ['title', 'fee', 'sort'],
+  Settings:   ['key', 'value'],
+};
+
+const DEFAULT_SETTINGS = {
+  club_name: 'ロハス フットサル部',
+  bib_colors: JSON.stringify(['オレンジ', '黄色', '青', 'ピンク', '緑', '白']),
+  default_fee: '500',
+  opening_balance: '0',
+};
+
+const DEFAULT_TITLES = [
+  { title: '部長', fee: 0, sort: 1 },
+  { title: '副部長', fee: '', sort: 2 },
+  { title: '元部長', fee: '', sort: 3 },
+];
+
+const LEVEL_MIN = 1, LEVEL_MAX = 5, LEVEL_DEFAULT = 3;
+
+// =====================================================================
+//  入口
+// =====================================================================
+function doGet() {
+  return json_({ ok: true, message: 'Lohas Futsal API is running' });
+}
+
+function doPost(e) {
+  let res;
+  try {
+    const req = JSON.parse((e && e.postData && e.postData.contents) || '{}');
+    const fn = API[req.action];
+    if (!fn) throw new Error('不明な操作です: ' + req.action);
+    // 同時書き込みでシートが壊れないよう、1リクエストずつ処理する
+    const lock = LockService.getScriptLock();
+    lock.waitLock(20000);
+    try {
+      res = { ok: true, data: fn(req) };
+    } finally {
+      lock.releaseLock();
+    }
+  } catch (err) {
+    res = { ok: false, error: err.message };
+  }
+  return json_(res);
+}
+
+function json_(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
+}
+
+/** 最初に1回だけエディタから実行：シート作成と初期値の投入 */
+function setup() {
+  // シート作成＋見出し行を最新の列定義にそろえる（列を追加したバージョンに更新したときも、もう一度実行すればOK）
+  Object.keys(SCHEMA).forEach(name => {
+    sheet_(name).getRange(1, 1, 1, SCHEMA[name].length).setValues([SCHEMA[name]]).setFontWeight('bold').setBackground('#ffd8a8');
+  });
+  if (readAll_('Titles').length === 0) appendMany_('Titles', DEFAULT_TITLES);
+  const s = readAll_('Settings');
+  Object.keys(DEFAULT_SETTINGS).forEach(k => {
+    if (!s.find(r => r.key === k)) append_('Settings', { key: k, value: DEFAULT_SETTINGS[k] });
+  });
+  Logger.log('セットアップ完了');
+}
+
+// =====================================================================
+//  API 一覧
+// =====================================================================
+const API = {
+  // --- ログイン前でも使える ---
+  publicInfo: () => ({ settings: getSettings_(), titles: titlesList_() }),
+
+  // --- アカウント ---
+  register: req => register_(req),
+  login: req => login_(req),
+  logout: req => { deleteWhere_('Sessions', s => s.token === req.token); return true; },
+  bootstrap: req => buildData_(auth_(req)),
+  changePassword: req => changePassword_(req),
+  updateMyProfile: req => updateMyProfile_(req),
+  setAvatar: req => setAvatar_(req),
+  approveTitle: req => approveTitle_(req),
+
+  // --- メンバー本人 ---
+  rsvp: req => rsvp_(req),
+
+  // --- 管理者 ---
+  saveEvent: req => saveEvent_(req),
+  deleteEvent: req => deleteEvent_(req),
+  setAttendance: req => setAttendance_(req),
+  setPayment: req => setPayment_(req),
+  makeTeams: req => makeTeams_(req),
+  publishTeams: req => publishTeams_(req),
+  moveMember: req => moveMember_(req),
+  makeMatches: req => makeMatches_(req),
+  saveScore: req => saveScore_(req),
+  addGoal: req => addGoal_(req),
+  setYoutube: req => setYoutube_(req),
+  saveLedger: req => saveLedger_(req),
+  deleteLedger: req => deleteLedger_(req),
+  addMember: req => addMemberByAdmin_(req),
+  updateMember: req => updateMember_(req),
+  resetPassword: req => resetPassword_(req),
+  mergeMembers: req => mergeMembers_(req),
+  saveSettings: req => saveSettings_(req),
+  saveTitles: req => saveTitles_(req),
+
+  // --- オーナー ---
+  setRole: req => setRole_(req),
+  transferOwner: req => transferOwner_(req),
+};
+
+// =====================================================================
+//  シート操作ヘルパー
+// =====================================================================
+function sheet_(name) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sh = ss.getSheetByName(name);
+  if (!sh) {
+    sh = ss.insertSheet(name);
+    // 全セルを「書式なしテキスト」に。'2026-12-10' や '19:00' が勝手に日付型へ変換されるのを防ぐ
+    sh.getRange(1, 1, sh.getMaxRows(), SCHEMA[name].length).setNumberFormat('@');
+    sh.getRange(1, 1, 1, SCHEMA[name].length).setValues([SCHEMA[name]]).setFontWeight('bold').setBackground('#ffd8a8');
+    sh.setFrozenRows(1);
+  }
+  return sh;
+}
+
+function normalize_(v) {
+  if (v instanceof Date) {
+    const hasTime = v.getHours() || v.getMinutes();
+    return Utilities.formatDate(v, TZ, hasTime ? 'yyyy-MM-dd HH:mm' : 'yyyy-MM-dd');
+  }
+  return v;
+}
+
+function readAll_(name) {
+  const sh = sheet_(name);
+  const last = sh.getLastRow();
+  if (last < 2) return [];
+  const cols = SCHEMA[name];
+  return sh.getRange(2, 1, last - 1, cols.length).getValues()
+    .map((r, i) => {
+      const o = { _row: i + 2 };
+      cols.forEach((c, j) => { o[c] = normalize_(r[j]); });
+      return o;
+    })
+    .filter(o => cols.some(c => o[c] !== ''));
+}
+
+function rowOf_(name, obj) {
+  return SCHEMA[name].map(c => (obj[c] === undefined || obj[c] === null) ? '' : obj[c]);
+}
+
+function append_(name, obj) {
+  appendMany_(name, [obj]); // appendRow だと書式なしテキストが効かない行が出るため、こちらに統一
+}
+
+function appendMany_(name, objs) {
+  if (!objs.length) return;
+  const sh = sheet_(name);
+  sh.getRange(sh.getLastRow() + 1, 1, objs.length, SCHEMA[name].length)
+    .setNumberFormat('@')
+    .setValues(objs.map(o => rowOf_(name, o)));
+}
+
+function update_(name, row, patch) {
+  const cols = SCHEMA[name];
+  const sh = sheet_(name);
+  const range = sh.getRange(row, 1, 1, cols.length);
+  const cur = range.getValues()[0];
+  cols.forEach((c, j) => { if (patch[c] !== undefined) cur[j] = patch[c] === null ? '' : patch[c]; });
+  range.setValues([cur]);
+}
+
+/** 条件に合う行を削除（残す行だけを書き戻す方式。1行ずつ deleteRow するより速い） */
+function deleteWhere_(name, pred) {
+  const all = readAll_(name);
+  const keep = all.filter(r => !pred(r));
+  if (keep.length === all.length) return;
+  const sh = sheet_(name);
+  const n = SCHEMA[name].length;
+  sh.getRange(2, 1, Math.max(sh.getLastRow() - 1, 1), n).clearContent();
+  if (keep.length) sh.getRange(2, 1, keep.length, n).setValues(keep.map(o => rowOf_(name, o)));
+}
+
+function newId_(prefix) {
+  return prefix + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+}
+function now_() { return Utilities.formatDate(new Date(), TZ, "yyyy-MM-dd'T'HH:mm:ss"); }
+function bool_(v) { return v === true || String(v).toUpperCase() === 'TRUE'; }
+function num_(v) { return (v === '' || v === null || v === undefined) ? null : Number(v); }
+
+// =====================================================================
+//  認証
+// =====================================================================
+function hash_(password, salt) {
+  // パスワードはそのまま保存せず、ソルト付きでハッシュ化を繰り返した値だけを保存する
+  let h = salt + ':' + password;
+  for (let i = 0; i < 300; i++) {
+    h = Utilities.base64Encode(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, h, Utilities.Charset.UTF_8));
+  }
+  return h;
+}
+
+function createSession_(memberId) {
+  const token = Utilities.getUuid() + Utilities.getUuid().slice(0, 8);
+  const exp = new Date(Date.now() + SESSION_DAYS * 86400000).toISOString();
+  // 期限切れセッションの掃除も兼ねる
+  deleteWhere_('Sessions', s => new Date(s.expires_at) < new Date());
+  append_('Sessions', { token: token, member_id: memberId, expires_at: exp });
+  return token;
+}
+
+function auth_(req, need) {
+  if (!req.token) throw new Error('LOGIN_REQUIRED');
+  const s = readAll_('Sessions').find(x => x.token === req.token);
+  if (!s || new Date(s.expires_at) < new Date()) throw new Error('LOGIN_REQUIRED');
+  const m = readAll_('Members').find(x => x.id === s.member_id);
+  if (!m || !bool_(m.active)) throw new Error('LOGIN_REQUIRED');
+  if (need === 'admin' && !isAdmin_(m)) throw new Error('管理者のみの操作です');
+  if (need === 'owner' && m.role !== 'owner') throw new Error('オーナーのみの操作です');
+  return m;
+}
+
+function isAdmin_(m) { return m.role === 'admin' || m.role === 'owner'; }
+
+/** 本人が入力するプロフィール項目のチェック（登録時と設定画面で共通） */
+function profileFromReq_(req) {
+  if (req.gender !== '男' && req.gender !== '女') throw new Error('性別を選んでください');
+  const by = parseInt(req.birth_year, 10);
+  const thisYear = new Date().getFullYear();
+  if (!(by >= thisYear - 90 && by <= thisYear - 5)) throw new Error('生まれ年を選んでください');
+  const level = parseInt(req.level, 10);
+  if (!(level >= LEVEL_MIN && level <= LEVEL_MAX)) throw new Error('フットサル熟練度を選んでください');
+  const title = String(req.title || '').trim();
+  if (title && !titlesList_().some(t => t.title === title)) throw new Error('役職が一覧にありません');
+  return { gender: req.gender, birth_year: by, level: level, title: title };
+}
+
+/**
+ * 役職の反映ルール：参加費が変わる役職（金額が設定されている役職）は管理者の承認が必要。
+ * それ以外（金額が空欄の役職・役職なし）はすぐ反映する。
+ * 戻り値は Members に書き込む { title, title_pending }
+ */
+function titlePatch_(requested, current) {
+  current = current || '';
+  if (!requested) return { title: '', title_pending: '' };               // 「なし」はすぐ反映（割引がなくなる方向なので）
+  if (requested === current) return { title: current, title_pending: '' };
+  const t = titlesList_().find(x => x.title === requested);
+  if (t && t.fee !== null) return { title: current, title_pending: requested }; // 承認待ちにする
+  return { title: requested, title_pending: '' };
+}
+
+function titlesList_() {
+  return readAll_('Titles').map(t => ({ title: t.title, fee: num_(t.fee), sort: Number(t.sort) || 99 }))
+    .sort((a, b) => a.sort - b.sort);
+}
+
+function register_(req) {
+  const name = String(req.name || '').trim();
+  const pw = String(req.password || '');
+  if (!name) throw new Error('名前を入力してください');
+  if (name.length > 20) throw new Error('名前は20文字以内にしてください');
+  if (pw.length < 4) throw new Error('パスワードは4文字以上にしてください');
+  const members = readAll_('Members');
+  const existing = members.find(m => m.name === name);
+  // 名前の重複を先に確認（入力ミスより先に「もう登録済み」と伝えた方が分かりやすい）
+  if (existing && existing.pass_hash) throw new Error('その名前はすでに登録されています。ログインしてください');
+  const prof = profileFromReq_(req);
+  const salt = Utilities.getUuid();
+  let memberId;
+
+  if (existing) {
+    // 旧データから取り込んだ「アカウント未作成」のメンバーなら、そのまま引き継げる
+    update_('Members', existing._row, Object.assign({ pass_hash: hash_(pw, salt), salt: salt, active: true }, prof,
+      titlePatch_(prof.title, existing.title)));
+    memberId = existing.id;
+  } else {
+    const hasOwner = members.some(m => m.role === 'owner');
+    memberId = newId_('M');
+    append_('Members', {
+      id: memberId, name: name, pass_hash: hash_(pw, salt), salt: salt, gender: prof.gender,
+      level: prof.level, birth_year: prof.birth_year,
+      // 最初の登録者（オーナー）は承認する人がいないので、選んだ役職をそのまま反映
+      title: hasOwner ? titlePatch_(prof.title, '').title : prof.title,
+      title_pending: hasOwner ? titlePatch_(prof.title, '').title_pending : '',
+      role: hasOwner ? 'member' : 'owner', // 最初の登録者がオーナー
+      active: true, created_at: now_(),
+    });
+  }
+  return { token: createSession_(memberId) };
+}
+
+function login_(req) {
+  const name = String(req.name || '').trim();
+  const m = readAll_('Members').find(x => x.name === name && bool_(x.active));
+  if (!m || !m.pass_hash || hash_(String(req.password || ''), m.salt) !== m.pass_hash) {
+    throw new Error('名前またはパスワードが違います');
+  }
+  return { token: createSession_(m.id) };
+}
+
+function changePassword_(req) {
+  const me = auth_(req);
+  if (hash_(String(req.oldPassword || ''), me.salt) !== me.pass_hash) throw new Error('今のパスワードが違います');
+  if (String(req.newPassword || '').length < 4) throw new Error('パスワードは4文字以上にしてください');
+  const salt = Utilities.getUuid();
+  update_('Members', me._row, { pass_hash: hash_(req.newPassword, salt), salt: salt });
+  return buildData_(me);
+}
+
+/** 本人によるプロフィール変更（マイページの設定画面から） */
+function updateMyProfile_(req) {
+  const me = auth_(req);
+  const prof = profileFromReq_(req);
+  const name = String(req.name || me.name).trim();
+  if (!name) throw new Error('名前を入力してください');
+  if (name !== me.name && readAll_('Members').some(m => m.name === name)) throw new Error('同じ名前のメンバーがいます');
+  // オーナーは自分で承認できる立場なので即反映。それ以外は参加費が変わる役職だけ承認待ち
+  const tp = me.role === 'owner' ? { title: prof.title, title_pending: '' } : titlePatch_(prof.title, me.title);
+  const patch = Object.assign({ name: name }, prof, tp);
+  update_('Members', me._row, patch);
+  const updated = Object.assign({}, me, patch);
+  recalcUpcomingFees_(updated);
+  return buildData_(updated);
+}
+
+/**
+ * キャラ（アバター）の保存。本人は自分の分、管理者は誰の分でも変更できる
+ * （写真を見ながら管理者がまとめて設定する使い方もできるように）
+ */
+function setAvatar_(req) {
+  const me = auth_(req);
+  const targetId = req.member_id || me.id;
+  if (targetId !== me.id && !isAdmin_(me)) throw new Error('他の人のキャラは管理者だけが変更できます');
+  const m = readAll_('Members').find(x => x.id === targetId);
+  if (!m) throw new Error('メンバーが見つかりません');
+  const a = req.avatar || {};
+  // 決められた選択肢だけを受け付ける（それ以外の値・余計な項目は捨てる）
+  const ENUMS = {
+    face: ['round', 'oval', 'square'],
+    hair: ['short', 'twoblock', 'side', 'center', 'mash', 'spiky', 'mohawk', 'perm', 'wolf', 'buzz', 'shortbob', 'bob', 'long', 'wave', 'pony', 'twin', 'bun'],
+    eyes: ['dot', 'round', 'smile', 'sharp', 'sleepy', 'wink', 'line'],
+    brows: ['none', 'normal', 'thick', 'up', 'angry', 'worried'],
+    mouth: ['grin', 'teeth', 'smile', 'smirk', 'cat', 'o', 'tongue', 'flat'],
+    glasses: ['none', 'square', 'round', 'sun'],
+    beard: ['none', 'stubble', 'mustache', 'full'],
+    hat: ['none', 'cap', 'band', 'beanie'],
+    pose: ['wave', 'idle', 'cheer', 'jump', 'kick', 'peace'],
+  };
+  const NUMS = { hairColor: 9, skin: 4, cloth: 9, hatColor: 9 }; // 0〜上限
+  const clean = {};
+  Object.keys(ENUMS).forEach(k => { clean[k] = ENUMS[k].includes(a[k]) ? a[k] : ENUMS[k][0]; });
+  Object.keys(NUMS).forEach(k => { clean[k] = Math.min(NUMS[k], Math.max(0, parseInt(a[k], 10) || 0)); });
+  // イラスト画像（任意）：GitHub Pages 上の img/avatars/〜 か https のURLだけ受け付ける
+  const img = String(a.img || '').trim();
+  clean.img = (img.length <= 300 && /^(https:\/\/[^\s"'<>]+|img\/avatars\/[\w\-.]+\.(png|webp|jpe?g|gif|svg))$/i.test(img)) ? img : '';
+  clean.blush = a.blush !== false;
+  clean.freckles = !!a.freckles;
+  update_('Members', m._row, { avatar: JSON.stringify(clean) });
+  return buildData_(targetId === me.id ? Object.assign({}, me, { avatar: JSON.stringify(clean) }) : me);
+}
+
+/** 役職の承認・却下（管理者） */
+function approveTitle_(req) {
+  const me = auth_(req, 'admin');
+  const m = readAll_('Members').find(x => x.id === req.member_id);
+  if (!m) throw new Error('メンバーが見つかりません');
+  if (!m.title_pending) throw new Error('承認待ちの役職はありません');
+  if (req.approve) {
+    update_('Members', m._row, { title: m.title_pending, title_pending: '' });
+    recalcUpcomingFees_(Object.assign({}, m, { title: m.title_pending }));
+  } else {
+    update_('Members', m._row, { title_pending: '' });
+  }
+  return buildData_(m.id === me.id ? Object.assign({}, me, req.approve ? { title: m.title_pending } : {}, { title_pending: '' }) : me);
+}
+
+/** 役職が変わったとき、今日以降・未払いの参加費を新しい役職で計算し直す */
+function recalcUpcomingFees_(member) {
+  const today = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd');
+  const events = readAll_('Events');
+  readAll_('Attendance').forEach(a => {
+    if (a.member_id !== member.id || a.status !== 'yes' || bool_(a.paid)) return;
+    const ev = events.find(e => e.id === a.event_id);
+    if (ev && ev.date >= today) update_('Attendance', a._row, { fee: feeFor_(member, ev) });
+  });
+}
+
+// =====================================================================
+//  画面に渡すデータ一式（権限によって見せる範囲を変える）
+// =====================================================================
+function getSettings_() {
+  const o = Object.assign({}, DEFAULT_SETTINGS);
+  readAll_('Settings').forEach(r => { o[r.key] = String(r.value); });
+  let bibs;
+  try { bibs = JSON.parse(o.bib_colors); } catch (e) { bibs = JSON.parse(DEFAULT_SETTINGS.bib_colors); }
+  return {
+    club_name: o.club_name,
+    bib_colors: bibs,
+    default_fee: Number(o.default_fee) || 0,
+    opening_balance: Number(o.opening_balance) || 0,
+  };
+}
+
+function setSetting_(key, value) {
+  const r = readAll_('Settings').find(x => x.key === key);
+  if (r) update_('Settings', r._row, { value: value });
+  else append_('Settings', { key: key, value: value });
+}
+
+function strip_(o) {
+  const c = Object.assign({}, o);
+  delete c._row;
+  return c;
+}
+
+function buildData_(me) {
+  const admin = isAdmin_(me);
+  const members = readAll_('Members').map(m => {
+    const o = {
+      id: m.id, name: m.name, gender: m.gender, title: m.title, role: m.role,
+      active: bool_(m.active), hasAccount: !!m.pass_hash, avatar: m.avatar || '',
+    };
+    if (admin) { // 熟練度・年齢は管理者にしか渡さない
+      o.level = Number(m.level) || LEVEL_DEFAULT;
+      o.birth_year = num_(m.birth_year);
+      o.title_pending = m.title_pending || '';
+    }
+    return o;
+  });
+  const attendance = readAll_('Attendance').map(a => {
+    const o = { id: a.id, event_id: a.event_id, member_id: a.member_id, status: a.status };
+    if (admin || a.member_id === me.id) { // お金の情報は本人と管理者だけ
+      o.fee = Number(a.fee) || 0;
+      o.paid = bool_(a.paid);
+    }
+    return o;
+  });
+  // チーム・試合・得点は「配信済み」の開催日の分だけ一般メンバーに送る（下書きは管理者だけ）
+  const events = readAll_('Events');
+  const hidden = new Set(admin ? [] : events.filter(e => !e.published_at).map(e => e.id));
+  const visible = r => !hidden.has(r.event_id);
+  const matches = readAll_('Matches').filter(visible).map(m => Object.assign(strip_(m), {
+    round: Number(m.round) || 1, slot: Number(m.slot) || 0,
+    home_score: num_(m.home_score), away_score: num_(m.away_score),
+    home_pk: num_(m.home_pk), away_pk: num_(m.away_pk),
+  }));
+  return {
+    me: { id: me.id, name: me.name, gender: me.gender, title: me.title, role: me.role, isAdmin: admin,
+          level: Number(me.level) || LEVEL_DEFAULT, birth_year: num_(me.birth_year),
+          created_at: String(me.created_at || '').slice(0, 10), avatar: me.avatar || '', title_pending: me.title_pending || '' },
+    members: members,
+    events: events.map(e => Object.assign(strip_(e), { fee_default: num_(e.fee_default) })),
+    attendance: attendance,
+    teams: readAll_('Teams').filter(visible).map(strip_),
+    matches: matches,
+    goals: readAll_('Goals').filter(visible).map(g => ({ id: g.id, event_id: g.event_id, match_id: g.match_id, member_id: g.member_id, team_key: g.team_key })),
+    titles: titlesList_(),
+    history: readAll_('TeamHistory').map(h => ({ date: h.date, session: h.session, team: String(h.team), member_id: h.member_id })),
+    settings: getSettings_(),
+    ledger: admin ? readAll_('Ledger').map(l => Object.assign(strip_(l), { amount: Number(l.amount) || 0 })) : [],
+  };
+}
+
+// =====================================================================
+//  出欠・参加費
+// =====================================================================
+function getEvent_(id) {
+  const ev = readAll_('Events').find(e => e.id === id);
+  if (!ev) throw new Error('開催日が見つかりません');
+  return ev;
+}
+
+/** 参加費の決め方：役職に金額が設定されていればそれ、なければ開催日の参加費、なければ既定値 */
+function feeFor_(member, ev) {
+  const t = readAll_('Titles').find(x => member.title && x.title === member.title);
+  if (t && num_(t.fee) !== null) return Number(t.fee);
+  if (num_(ev.fee_default) !== null) return Number(ev.fee_default);
+  return getSettings_().default_fee;
+}
+
+function upsertAttendance_(ev, member, status) {
+  const rows = readAll_('Attendance');
+  const cur = rows.find(a => a.event_id === ev.id && a.member_id === member.id);
+  if (cur) {
+    const patch = { status: status, updated_at: now_() };
+    if (status === 'yes' && !bool_(cur.paid)) patch.fee = feeFor_(member, ev); // 未払いなら最新の役職で再計算
+    update_('Attendance', cur._row, patch);
+  } else {
+    append_('Attendance', {
+      id: newId_('A'), event_id: ev.id, member_id: member.id, status: status,
+      fee: status === 'yes' ? feeFor_(member, ev) : 0, paid: false, paid_at: '', updated_at: now_(),
+    });
+  }
+}
+
+function rsvp_(req) {
+  const me = auth_(req);
+  const ev = getEvent_(req.event_id);
+  if (ev.status !== 'open') throw new Error('この開催日の受付は締め切られています');
+  upsertAttendance_(ev, me, req.status === 'yes' ? 'yes' : 'no');
+  return buildData_(me);
+}
+
+function setAttendance_(req) {
+  const me = auth_(req, 'admin');
+  const ev = getEvent_(req.event_id);
+  const m = readAll_('Members').find(x => x.id === req.member_id);
+  if (!m) throw new Error('メンバーが見つかりません');
+  upsertAttendance_(ev, m, req.status === 'yes' ? 'yes' : 'no');
+  return buildData_(me);
+}
+
+function setPayment_(req) {
+  const me = auth_(req, 'admin');
+  const a = readAll_('Attendance').find(x => x.id === req.attendance_id);
+  if (!a) throw new Error('出欠データが見つかりません');
+  const patch = {};
+  if (req.fee !== undefined) patch.fee = Number(req.fee) || 0;
+  if (req.paid !== undefined) {
+    patch.paid = !!req.paid;
+    patch.paid_at = req.paid ? now_() : '';
+  }
+  update_('Attendance', a._row, patch);
+  return buildData_(me);
+}
+
+// =====================================================================
+//  開催日
+// =====================================================================
+function saveEvent_(req) {
+  const me = auth_(req, 'admin');
+  const e = req.event || {};
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(e.date || '')) throw new Error('日付を入力してください');
+  const data = {
+    date: e.date, start_time: e.start_time || '', place: e.place || '',
+    fee_default: (e.fee_default === '' || e.fee_default === undefined) ? '' : Number(e.fee_default),
+    status: ['open', 'closed', 'done'].includes(e.status) ? e.status : 'open',
+    note: e.note || '',
+  };
+  if (e.id) {
+    const cur = getEvent_(e.id);
+    update_('Events', cur._row, data);
+  } else {
+    append_('Events', Object.assign({ id: newId_('E'), format: '', created_at: now_() }, data));
+  }
+  return buildData_(me);
+}
+
+function deleteEvent_(req) {
+  const me = auth_(req, 'admin');
+  const id = req.event_id;
+  deleteWhere_('Goals', g => g.event_id === id);
+  deleteWhere_('Matches', m => m.event_id === id);
+  deleteWhere_('Teams', t => t.event_id === id);
+  deleteWhere_('Attendance', a => a.event_id === id);
+  deleteWhere_('Events', e => e.id === id);
+  return buildData_(me);
+}
+
+// =====================================================================
+//  チーム分け（旧アプリのアルゴリズムを移植＋入れ替えによる改善を追加）
+//   優先順位：①男女比・人数 ②熟練度 ③年齢 ④過去に同じチームになった回数
+// =====================================================================
+const TEAM_KEYS = 'ABCDEFGH'.split('');
+
+function makeTeams_(req) {
+  const me = auth_(req, 'admin');
+  const ev = getEvent_(req.event_id);
+  const n = parseInt(req.team_count, 10);
+  if (!(n >= 2 && n <= 8)) throw new Error('チーム数は2〜8にしてください');
+
+  const members = readAll_('Members');
+  const players = readAll_('Attendance')
+    .filter(a => a.event_id === ev.id && a.status === 'yes')
+    .map(a => members.find(m => m.id === a.member_id))
+    .filter(Boolean)
+    .map(m => ({ id: m.id, gender: m.gender, level: Number(m.level) || LEVEL_DEFAULT, age: ageOf_(m.birth_year) }));
+  if (players.length < n) throw new Error('参加者がチーム数より少ないです（参加 ' + players.length + '人）');
+
+  // 年齢が未登録の人は、参加者の平均年齢として扱う（チームの年齢バランス計算に使うだけ）
+  const known = players.filter(p => p.age !== null);
+  const avgAge = known.length ? known.reduce((s, p) => s + p.age, 0) / known.length : 30;
+  players.forEach(p => { if (p.age === null) p.age = avgAge; });
+
+  const history = pairCounts_(ev.id);
+  const teams = divideTeams(players, n, history);
+
+  const bibs = getSettings_().bib_colors;
+  const rows = [];
+  teams.forEach((team, i) => team.forEach(p => rows.push({
+    event_id: ev.id, team_key: TEAM_KEYS[i], bib_color: bibs[i % bibs.length] || '', member_id: p.id,
+  })));
+  deleteWhere_('Teams', t => t.event_id === ev.id);
+  deleteWhere_('Matches', m => m.event_id === ev.id); // チームが変わったので対戦表も作り直し
+  deleteWhere_('Goals', g => g.event_id === ev.id);
+  appendMany_('Teams', rows);
+  update_('Events', ev._row, { format: '', published_at: '' }); // 中身が変わったので下書きに戻す
+  return buildData_(me);
+}
+
+function ageOf_(birthYear) {
+  const by = num_(birthYear);
+  return by ? new Date().getFullYear() - by : null;
+}
+
+/** 過去の開催で同じチームだったペアの回数（今回の開催は除く） */
+function pairCounts_(excludeEventId) {
+  const groups = {};
+  readAll_('Teams').forEach(t => {
+    if (t.event_id === excludeEventId) return;
+    const k = t.event_id + '|' + t.team_key;
+    (groups[k] = groups[k] || []).push(t.member_id);
+  });
+  // アプリ導入前の実績（KUMIWAKE）も「同じチームになった回数」に含める
+  readAll_('TeamHistory').forEach(h => {
+    const k = 'H|' + h.session + '|' + h.team;
+    (groups[k] = groups[k] || []).push(h.member_id);
+  });
+  const counts = {};
+  Object.keys(groups).forEach(k => {
+    const ids = groups[k];
+    for (let i = 0; i < ids.length; i++) for (let j = i + 1; j < ids.length; j++) {
+      const key = [ids[i], ids[j]].sort().join('|');
+      counts[key] = (counts[key] || 0) + 1;
+    }
+  });
+  return counts;
+}
+
+/** チーム分け本体（GASに依存しない純粋な関数。テストしやすいよう分離） */
+function divideTeams(players, n, history) {
+  let best = null, bestPenalty = Infinity;
+  for (let i = 0; i < 300; i++) {
+    const cand = snakeDraft_(players, n);
+    const p = teamPenalty_(cand, history);
+    if (p < bestPenalty) { bestPenalty = p; best = cand; }
+  }
+  // 山登り法：2人を入れ替えてペナルティが下がるなら採用（スネーク方式だけでは届かない組み合わせを探す）
+  for (let k = 0; k < 3000; k++) {
+    const a = Math.floor(Math.random() * n), b = Math.floor(Math.random() * n);
+    if (a === b || !best[a].length || !best[b].length) continue;
+    const i = Math.floor(Math.random() * best[a].length), j = Math.floor(Math.random() * best[b].length);
+    const tmp = best[a][i]; best[a][i] = best[b][j]; best[b][j] = tmp;
+    const p = teamPenalty_(best, history);
+    if (p <= bestPenalty) bestPenalty = p;
+    else { best[b][j] = best[a][i]; best[a][i] = tmp; } // 元に戻す
+  }
+  return best;
+}
+
+function snakeDraft_(players, n) {
+  const teams = Array.from({ length: n }, () => []);
+  const byLevel = arr => { shuffle_(arr); return arr.sort((a, b) => b.level - a.level); };
+  const men = byLevel(players.filter(p => p.gender === '男'));
+  const women = byLevel(players.filter(p => p.gender === '女'));
+  const other = byLevel(players.filter(p => p.gender !== '男' && p.gender !== '女'));
+  const groups = (men.length >= women.length ? [men, women] : [women, men]).concat([other]);
+  let idx = 0, dir = 1;
+  groups.forEach(g => g.forEach(p => {
+    teams[idx].push(p);
+    idx += dir;
+    if (idx >= n) { idx = n - 1; dir = -1; } else if (idx < 0) { idx = 0; dir = 1; }
+  }));
+  return teams;
+}
+
+function teamPenalty_(teams, history) {
+  let penalty = 0;
+  const stats = teams.map(t => ({
+    men: t.filter(p => p.gender === '男').length,
+    women: t.filter(p => p.gender === '女').length,
+    size: t.length,
+    level: t.reduce((s, p) => s + p.level, 0),
+    age: t.reduce((s, p) => s + (p.age || 0), 0),
+  }));
+  for (let i = 0; i < stats.length; i++) for (let j = i + 1; j < stats.length; j++) {
+    penalty += Math.abs(stats[i].men - stats[j].men) * 100000;
+    penalty += Math.abs(stats[i].women - stats[j].women) * 100000;
+    penalty += Math.abs(stats[i].size - stats[j].size) * 100000;
+    penalty += Math.abs(stats[i].level - stats[j].level) * 1000;
+    penalty += Math.abs(stats[i].age - stats[j].age) * 5; // 年齢合計10歳差で50（熟練度1段階＝1000より軽く、重複回避より重い）
+  }
+  teams.forEach(t => {
+    for (let i = 0; i < t.length; i++) for (let j = i + 1; j < t.length; j++) {
+      const c = history[[t[i].id, t[j].id].sort().join('|')];
+      if (c) penalty += c * 10;
+    }
+  });
+  return penalty;
+}
+
+function shuffle_(arr) {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const t = arr[i]; arr[i] = arr[j]; arr[j] = t;
+  }
+  return arr;
+}
+
+/** 管理者が確認したチーム・対戦表を、みんなのマイページに配信する（publish=false で取り下げ） */
+function publishTeams_(req) {
+  const me = auth_(req, 'admin');
+  const ev = getEvent_(req.event_id);
+  if (req.publish === false) {
+    update_('Events', ev._row, { published_at: '' });
+    return buildData_(me);
+  }
+  if (!readAll_('Teams').some(t => t.event_id === ev.id)) throw new Error('先にチーム分けをしてください');
+  update_('Events', ev._row, { published_at: now_() });
+  return buildData_(me);
+}
+
+function moveMember_(req) {
+  const me = auth_(req, 'admin');
+  const ev = getEvent_(req.event_id);
+  update_('Events', ev._row, { published_at: '' }); // メンバーが動いたので下書きに戻す
+  const rows = readAll_('Teams').filter(t => t.event_id === req.event_id);
+  const cur = rows.find(t => t.member_id === req.member_id);
+  const target = rows.find(t => t.team_key === req.team_key);
+  if (!target) throw new Error('移動先のチームがありません');
+  if (cur) {
+    update_('Teams', cur._row, { team_key: target.team_key, bib_color: target.bib_color });
+  } else {
+    append_('Teams', { event_id: req.event_id, team_key: target.team_key, bib_color: target.bib_color, member_id: req.member_id });
+  }
+  return buildData_(me);
+}
+
+// =====================================================================
+//  対戦表（リーグ戦／トーナメント）
+// =====================================================================
+function makeMatches_(req) {
+  const me = auth_(req, 'admin');
+  const ev = getEvent_(req.event_id);
+  const keys = Array.from(new Set(readAll_('Teams').filter(t => t.event_id === ev.id).map(t => t.team_key))).sort();
+  if (keys.length < 2) throw new Error('先にチーム分けをしてください');
+  const format = req.format === 'tournament' ? 'tournament' : 'league';
+  const rows = format === 'league'
+    ? buildLeague(keys, Math.max(1, parseInt(req.rounds, 10) || 1))
+    : buildTournament(shuffle_(keys.slice()));
+  rows.forEach(r => { r.event_id = ev.id; r.updated_at = now_(); });
+  deleteWhere_('Matches', m => m.event_id === ev.id);
+  deleteWhere_('Goals', g => g.event_id === ev.id);
+  appendMany_('Matches', rows);
+  update_('Events', ev._row, { format: format, published_at: '' }); // 対戦表が変わったので下書きに戻す
+  return buildData_(me);
+}
+
+/** 総当たり（サークル方式で、同じチームが連戦しにくい順番に並べる） */
+function buildLeague(keys, rounds) {
+  const list = keys.slice();
+  if (list.length % 2) list.push(null); // 奇数なら「休み」を入れる
+  const n = list.length;
+  const pairs = [];
+  let arr = list.slice();
+  for (let r = 0; r < n - 1; r++) {
+    for (let i = 0; i < n / 2; i++) {
+      const h = arr[i], a = arr[n - 1 - i];
+      if (h && a) pairs.push(r % 2 ? [a, h] : [h, a]);
+    }
+    arr = [arr[0]].concat([arr[n - 1]], arr.slice(1, n - 1)); // 先頭固定で回転
+  }
+  const rows = [];
+  for (let c = 0; c < rounds; c++) {
+    pairs.forEach((p, i) => rows.push({
+      id: newId_('G'), type: 'league', round: c + 1, slot: i,
+      home: c % 2 ? p[1] : p[0], away: c % 2 ? p[0] : p[1],
+    }));
+  }
+  return rows;
+}
+
+/** シングルエリミネーション。シード枠（不戦勝）は1回戦を作らず2回戦に直接入れる */
+function buildTournament(keys) {
+  const n = keys.length;
+  let size = 1;
+  while (size < n) size *= 2;
+  const byes = size - n;
+  const roundsCount = Math.log(size) / Math.log(2);
+  const ids = []; // ids[r][slot]
+  for (let r = 1; r <= roundsCount; r++) {
+    ids[r] = [];
+    for (let s = 0; s < size / Math.pow(2, r); s++) ids[r][s] = newId_('T');
+  }
+  const matches = {};
+  for (let r = 1; r <= roundsCount; r++) {
+    ids[r].forEach((id, s) => {
+      matches[id] = {
+        id: id, type: 'tournament', round: r, slot: s, home: '', away: '',
+        next_match_id: r < roundsCount ? ids[r + 1][Math.floor(s / 2)] : '',
+        next_side: r < roundsCount ? (s % 2 === 0 ? 'home' : 'away') : '',
+      };
+    });
+  }
+  let t = 0;
+  const skip = {};
+  ids[1].forEach((id, s) => {
+    const m = matches[id];
+    if (s < byes) { // 不戦勝：次の試合に直接入れる
+      matches[m.next_match_id][m.next_side] = keys[t++];
+      skip[id] = true;
+    } else {
+      m.home = keys[t++];
+      m.away = keys[t++];
+    }
+  });
+  return Object.keys(matches).filter(id => !skip[id]).map(id => matches[id]);
+}
+
+function winnerOf(m) {
+  if (!m.home || !m.away) return '';
+  const hs = num_(m.home_score), as = num_(m.away_score);
+  if (hs === null || as === null) return '';
+  if (hs !== as) return hs > as ? m.home : m.away;
+  const hp = num_(m.home_pk), ap = num_(m.away_pk);
+  if (hp === null || ap === null || hp === ap) return '';
+  return hp > ap ? m.home : m.away;
+}
+
+function saveScore_(req) {
+  const me = auth_(req, 'admin');
+  const all = readAll_('Matches');
+  const m = all.find(x => x.id === req.match_id);
+  if (!m) throw new Error('試合が見つかりません');
+  const val = v => (v === '' || v === null || v === undefined) ? '' : Math.max(0, parseInt(v, 10) || 0);
+  const patch = {
+    home_score: val(req.home_score), away_score: val(req.away_score),
+    home_pk: val(req.home_pk), away_pk: val(req.away_pk), updated_at: now_(),
+  };
+  update_('Matches', m._row, patch);
+  if (m.type === 'tournament' && m.next_match_id) {
+    // 勝者を次の試合へ自動で進める（結果を消したら次の枠も空ける）
+    const next = all.find(x => x.id === m.next_match_id);
+    if (next) {
+      const p = {};
+      p[m.next_side] = winnerOf(Object.assign({}, m, patch));
+      update_('Matches', next._row, p);
+    }
+  }
+  return buildData_(me);
+}
+
+/** 得点者の記録。delta=1 で1点追加、-1 で1点取り消し */
+function addGoal_(req) {
+  const me = auth_(req, 'admin');
+  const m = readAll_('Matches').find(x => x.id === req.match_id);
+  if (!m) throw new Error('試合が見つかりません');
+  const t = readAll_('Teams').find(x => x.event_id === m.event_id && x.member_id === req.member_id);
+  if (!t || (t.team_key !== m.home && t.team_key !== m.away)) throw new Error('この試合に出ていないメンバーです');
+  if (Number(req.delta) < 0) {
+    const goals = readAll_('Goals').filter(g => g.match_id === m.id && g.member_id === req.member_id);
+    if (goals.length) {
+      const lastId = goals[goals.length - 1].id;
+      deleteWhere_('Goals', g => g.id === lastId);
+    }
+  } else {
+    append_('Goals', { id: newId_('S'), event_id: m.event_id, match_id: m.id, member_id: req.member_id, team_key: t.team_key, created_at: now_() });
+  }
+  return buildData_(me);
+}
+
+function setYoutube_(req) {
+  const me = auth_(req, 'admin');
+  const m = readAll_('Matches').find(x => x.id === req.match_id);
+  if (!m) throw new Error('試合が見つかりません');
+  const url = String(req.url || '').trim();
+  if (url && !/^https:\/\/(www\.|m\.)?(youtube\.com|youtu\.be)\//.test(url)) {
+    throw new Error('YouTubeのURL（https://youtu.be/… など）を入れてください');
+  }
+  update_('Matches', m._row, { youtube_url: url });
+  return buildData_(me);
+}
+
+// =====================================================================
+//  お金（参加費以外の収入・支出）
+// =====================================================================
+function saveLedger_(req) {
+  const me = auth_(req, 'admin');
+  const l = req.entry || {};
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(l.date || '')) throw new Error('日付を入力してください');
+  const amount = parseInt(l.amount, 10);
+  if (!(amount > 0)) throw new Error('金額を入力してください');
+  append_('Ledger', {
+    id: newId_('L'), date: l.date, kind: l.kind === 'in' ? 'in' : 'out',
+    category: l.category || 'その他', amount: amount, note: l.note || '', created_at: now_(),
+  });
+  return buildData_(me);
+}
+
+function deleteLedger_(req) {
+  const me = auth_(req, 'admin');
+  deleteWhere_('Ledger', l => l.id === req.id);
+  return buildData_(me);
+}
+
+// =====================================================================
+//  メンバー管理
+// =====================================================================
+function addMemberByAdmin_(req) {
+  // スマホを持っていない人・ゲスト用。アカウントなしで登録し、あとで本人が同じ名前で登録すれば引き継げる
+  const me = auth_(req, 'admin');
+  const name = String(req.name || '').trim();
+  if (!name) throw new Error('名前を入力してください');
+  if (readAll_('Members').some(m => m.name === name)) throw new Error('同じ名前のメンバーがいます');
+  append_('Members', {
+    id: newId_('M'), name: name, pass_hash: '', salt: '', gender: req.gender === '女' ? '女' : '男',
+    level: clampLevel_(req.level), birth_year: num_(req.birth_year) || '',
+    title: '', role: 'member', active: true, created_at: now_(),
+  });
+  return buildData_(me);
+}
+
+function updateMember_(req) {
+  const me = auth_(req, 'admin');
+  const m = readAll_('Members').find(x => x.id === req.member_id);
+  if (!m) throw new Error('メンバーが見つかりません');
+  const p = req.patch || {};
+  const patch = {};
+  if (p.name !== undefined) {
+    const nm = String(p.name).trim();
+    if (!nm) throw new Error('名前が空です');
+    if (readAll_('Members').some(x => x.name === nm && x.id !== m.id)) throw new Error('同じ名前のメンバーがいます');
+    patch.name = nm;
+  }
+  if (p.gender !== undefined) patch.gender = p.gender === '女' ? '女' : '男';
+  if (p.level !== undefined) patch.level = clampLevel_(p.level);
+  if (p.birth_year !== undefined) patch.birth_year = num_(p.birth_year) || '';
+  if (p.title !== undefined) { patch.title = String(p.title); patch.title_pending = ''; } // 管理者が決めたら承認待ちは消す
+  if (p.active !== undefined) {
+    if (m.role === 'owner' && !p.active) throw new Error('オーナーは無効にできません');
+    patch.active = !!p.active;
+  }
+  update_('Members', m._row, patch);
+  if (patch.title !== undefined) recalcUpcomingFees_(Object.assign({}, m, patch));
+  return buildData_(me);
+}
+
+function clampLevel_(v) {
+  const n = parseInt(v, 10);
+  return n >= LEVEL_MIN && n <= LEVEL_MAX ? n : LEVEL_DEFAULT;
+}
+
+function resetPassword_(req) {
+  const me = auth_(req, 'admin');
+  const m = readAll_('Members').find(x => x.id === req.member_id);
+  if (!m) throw new Error('メンバーが見つかりません');
+  if (m.role === 'owner' && me.role !== 'owner') throw new Error('オーナーのパスワードはリセットできません');
+  update_('Members', m._row, { pass_hash: '', salt: '' }); // 本人が同じ名前で登録し直せる状態に
+  deleteWhere_('Sessions', s => s.member_id === m.id);
+  return buildData_(me);
+}
+
+/** 重複メンバーの統合（例：「新井田」と「新井田恵介」）。from の記録を into に移して from を消す */
+function mergeMembers_(req) {
+  const me = auth_(req, 'admin');
+  const fromId = req.from_id, intoId = req.into_id;
+  if (!fromId || !intoId || fromId === intoId) throw new Error('統合するメンバーを選んでください');
+  const members = readAll_('Members');
+  const from = members.find(m => m.id === fromId);
+  if (!from || !members.find(m => m.id === intoId)) throw new Error('メンバーが見つかりません');
+  if (from.role === 'owner') throw new Error('オーナーは統合元にできません');
+
+  const att = readAll_('Attendance');
+  const intoEvents = new Set(att.filter(a => a.member_id === intoId).map(a => a.event_id));
+  att.filter(a => a.member_id === fromId).forEach(a => {
+    if (!intoEvents.has(a.event_id)) update_('Attendance', a._row, { member_id: intoId });
+  });
+  deleteWhere_('Attendance', a => a.member_id === fromId);
+  readAll_('Teams').filter(t => t.member_id === fromId).forEach(t => update_('Teams', t._row, { member_id: intoId }));
+  readAll_('Goals').filter(g => g.member_id === fromId).forEach(g => update_('Goals', g._row, { member_id: intoId }));
+  readAll_('TeamHistory').filter(h => h.member_id === fromId).forEach(h => update_('TeamHistory', h._row, { member_id: intoId }));
+  deleteWhere_('Sessions', s => s.member_id === fromId);
+  deleteWhere_('Members', m => m.id === fromId);
+  return buildData_(me);
+}
+
+function setRole_(req) {
+  const me = auth_(req, 'owner');
+  const m = readAll_('Members').find(x => x.id === req.member_id);
+  if (!m) throw new Error('メンバーが見つかりません');
+  if (m.role === 'owner') throw new Error('オーナーの権限は変更できません');
+  update_('Members', m._row, { role: req.role === 'admin' ? 'admin' : 'member' });
+  return buildData_(me);
+}
+
+function transferOwner_(req) {
+  const me = auth_(req, 'owner');
+  const m = readAll_('Members').find(x => x.id === req.member_id);
+  if (!m || !m.pass_hash) throw new Error('アカウント登録済みのメンバーを選んでください');
+  update_('Members', m._row, { role: 'owner' });
+  update_('Members', me._row, { role: 'admin' }); // 元オーナーは管理者として残る
+  return buildData_(Object.assign({}, me, { role: 'admin' }));
+}
+
+function saveSettings_(req) {
+  const me = auth_(req, 'admin');
+  const s = req.settings || {};
+  if (s.club_name !== undefined) setSetting_('club_name', String(s.club_name));
+  if (s.bib_colors !== undefined) {
+    const list = (Array.isArray(s.bib_colors) ? s.bib_colors : []).map(x => String(x).trim()).filter(Boolean);
+    if (list.length < 2) throw new Error('ビブスの色は2色以上登録してください');
+    setSetting_('bib_colors', JSON.stringify(list));
+  }
+  if (s.default_fee !== undefined) setSetting_('default_fee', String(parseInt(s.default_fee, 10) || 0));
+  if (s.opening_balance !== undefined) setSetting_('opening_balance', String(parseInt(s.opening_balance, 10) || 0));
+  return buildData_(me);
+}
+
+function saveTitles_(req) {
+  const me = auth_(req, 'admin');
+  const list = (req.titles || [])
+    .map((t, i) => ({ title: String(t.title || '').trim(), fee: (t.fee === '' || t.fee === null) ? '' : Number(t.fee), sort: i + 1 }))
+    .filter(t => t.title);
+  deleteWhere_('Titles', () => true);
+  appendMany_('Titles', list);
+  return buildData_(me);
+}
+
+// =====================================================================
+//  旧スプレッドシートからの取り込み（エディタから1回だけ実行）
+//   「フォームの回答 1」の 参加日・メンバー名・役職 を読み込み、
+//   メンバー（アカウント未作成）・開催日・出欠（支払い済み）として登録します。
+//   何度実行しても、同じ日・同じ人の出欠は二重登録されません。
+// =====================================================================
+function importLegacyAttendance() {
+  setup();
+  const src = SpreadsheetApp.openById(LEGACY_SPREADSHEET_ID).getSheetByName('フォームの回答 1');
+  const rows = src.getDataRange().getValues().slice(1);
+  const settings = getSettings_();
+  const titles = readAll_('Titles');
+  const members = readAll_('Members');
+  const events = readAll_('Events');
+  const att = readAll_('Attendance');
+  const attKeys = new Set(att.map(a => a.event_id + '|' + a.member_id));
+  const newMembers = [], newEvents = [], newAtt = [];
+  const latestTitle = {};
+
+  rows.forEach(r => {
+    const date = r[1] instanceof Date ? Utilities.formatDate(r[1], TZ, 'yyyy-MM-dd')
+      : String(r[1] || '').replace(/\//g, '-').trim();
+    const name = String(r[4] || r[2] || '').trim();
+    const title = String(r[3] || '').trim();
+    if (!/^\d{4}-\d{1,2}-\d{1,2}$/.test(date) || !name) return;
+    const d = date.split('-').map((x, i) => i ? ('0' + x).slice(-2) : x).join('-');
+
+    let m = members.concat(newMembers).find(x => x.name === name);
+    if (!m) {
+      m = { id: newId_('M'), name: name, pass_hash: '', salt: '', gender: '', level: LEVEL_DEFAULT, title: '',
+            role: 'member', active: true, created_at: now_() };
+      newMembers.push(m);
+    }
+    latestTitle[m.id] = title;
+
+    let ev = events.concat(newEvents).find(x => x.date === d);
+    if (!ev) {
+      ev = { id: newId_('E'), date: d, start_time: '', place: '', fee_default: settings.default_fee,
+             status: 'done', format: '', note: '旧フォームから取り込み', created_at: now_() };
+      newEvents.push(ev);
+    }
+    const key = ev.id + '|' + m.id;
+    if (attKeys.has(key)) return;
+    attKeys.add(key);
+    const t = titles.find(x => title && x.title === title);
+    const fee = (t && num_(t.fee) !== null) ? Number(t.fee) : settings.default_fee;
+    newAtt.push({ id: newId_('A'), event_id: ev.id, member_id: m.id, status: 'yes',
+                  fee: fee, paid: true, paid_at: d, updated_at: now_() });
+  });
+
+  newMembers.forEach(m => { if (latestTitle[m.id]) m.title = latestTitle[m.id]; });
+  appendMany_('Members', newMembers);
+  appendMany_('Events', newEvents);
+  appendMany_('Attendance', newAtt);
+  Logger.log('取り込み完了：メンバー ' + newMembers.length + '人 / 開催日 ' + newEvents.length + '件 / 出欠 ' + newAtt.length + '件');
+}
+
+// =====================================================================
+//  写真から作ったキャラの一括登録（エディタから1回実行）
+//   name に参加名を入れて applyPhotoAvatars を実行すると、その人のキャラになります。
+//   名前が空の行・見つからない名前は飛ばします（あとから本人が設定画面で変更可能）。
+//   番号は「似顔キャラ候補」の画像の番号と同じです。
+// =====================================================================
+
+function applyPhotoAvatars() {
+  setup();
+  const members = readAll_('Members');
+  const log = [];
+  PHOTO_AVATARS.forEach(p => {
+    if (!p.name) return;
+    const m = members.find(x => x.name === p.name);
+    if (!m) { log.push(p.no + '番：「' + p.name + '」が見つかりません'); return; }
+    const a = Object.assign({ face: 'round', brows: 'normal', glasses: 'none', beard: 'none', hat: 'none', blush: true, freckles: false, cloth: 1 }, p.avatar);
+    update_('Members', m._row, { avatar: JSON.stringify(a) });
+    log.push(p.no + '番 → ' + p.name);
+  });
+  Logger.log(log.join('\n') || '名前が入っている行がありません');
+}
+
+// =====================================================================
+//  KUMIWAKE（組分けアプリ）2026年度の実績の取り込み（エディタから1回実行）
+//   スクショ19枚から読み取った14回分。1日に何度か組み直した日は、それぞれ別の回として記録。
+//   ・名前が一致するメンバー（または下の「別名」）に紐づけ、見つからなければアカウントなしで作成
+//   ・何回実行しても二重登録はされない（source＝kumiwake2026 の行を入れ直す）
+//   ※ 6/4・7/30 20:47・11/5 のグループ2はスクショの下が切れていて、続きがある可能性あり
+// =====================================================================
+// KUMIWAKEでの呼び名 → アプリ／旧フォームでの名前の候補（同じ人として紐づける）
+
+function importKumiwake2026() {
+  setup();
+  const members = readAll_('Members');
+  const findMember = name => members.find(m => m.name === name) ||
+    members.find(m => (KUMIWAKE_ALIASES[name] || []).includes(m.name));
+  const newMembers = [], rows = [];
+  KUMIWAKE_2026.forEach((sess, si) => {
+    const session = 'kw' + sess.date.replace(/-/g, '') + '-' + sess.time.replace(':', '');
+    sess.groups.forEach((g, gi) => g.forEach(name => {
+      let m = findMember(name);
+      if (!m) {
+        m = { id: newId_('M'), name: name, pass_hash: '', salt: '', gender: KUMIWAKE_WOMEN.includes(name) ? '女' : '男',
+              level: LEVEL_DEFAULT, title: '', role: 'member', active: true, created_at: now_() };
+        members.push(m); newMembers.push(m);
+      } else if (!m.gender && m._row) {
+        update_('Members', m._row, { gender: KUMIWAKE_WOMEN.includes(name) ? '女' : '男' });
+      }
+      rows.push({ id: newId_('H'), date: sess.date, session: session, team: gi + 1, member_id: m.id, source: 'kumiwake2026' });
+    }));
+  });
+  appendMany_('Members', newMembers);
+  deleteWhere_('TeamHistory', h => h.source === 'kumiwake2026');
+  appendMany_('TeamHistory', rows);
+  Logger.log('KUMIWAKE取り込み完了：' + KUMIWAKE_2026.length + '回 / ' + rows.length + '行 / 新規メンバー ' + newMembers.length + '人（' + newMembers.map(m => m.name).join('、') + '）');
+}
