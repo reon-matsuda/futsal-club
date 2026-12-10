@@ -7,6 +7,12 @@
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="フットサル部⚽">
   <title>フットサル部</title>
+  <!-- ホーム画面に追加したときのアプリ情報（iPhoneは「ホーム画面に追加」したアプリでだけ通知を受け取れる） -->
+  <link rel="manifest" href="manifest.json">
+  <link rel="apple-touch-icon" href="img/icons/apple-touch-icon.png">
+  <link rel="icon" type="image/png" href="img/icons/icon-192.png">
+  <!-- 通知（OneSignal）の部品。読み込みを待たずに画面を表示できるよう defer で読む -->
+  <script src="https://cdn.onesignal.com/sdks/web/v16/OneSignalSDK.page.js" defer></script>
   <!-- 丸ゴシック（Zen Maru Gothic）：やわらかいけれど字の形が整っていて読みやすい -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>

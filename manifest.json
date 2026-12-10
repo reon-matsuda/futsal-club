@@ -1,0 +1,16 @@
+{
+  "name": "フットサル部",
+  "short_name": "フットサル部",
+  "description": "出欠・チーム・試合の記録",
+  "start_url": "/futsal-club/",
+  "scope": "/futsal-club/",
+  "display": "standalone",
+  "background_color": "#F6F2EA",
+  "theme_color": "#F6F2EA",
+  "lang": "ja",
+  "icons": [
+    { "src": "img/icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "img/icons/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "img/icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

@@ -117,6 +117,121 @@
     try { S.pub = await api('publicInfo'); } catch (e) { S.pub = { titles: [] }; }
   }
 
+  // ===================================================================
+  //  通知（OneSignal の Webプッシュ）
+  //   ・この端末を「アプリのメンバーID」に結びつける（OneSignal.login）
+  //   ・GAS からメンバーIDを宛先に送ると、その人の端末に届く
+  // ===================================================================
+  const CFG = window.APP_CONFIG || {};
+  const Push = {
+    os: null,       // 初期化が終わった OneSignal
+    failed: false,  // 読み込めなかった（広告ブロック・通信エラーなど）
+    init() {
+      if (!CFG.ONESIGNAL_APP_ID) return;
+      window.OneSignalDeferred = window.OneSignalDeferred || [];
+      window.OneSignalDeferred.push(async OneSignal => {
+        try {
+          await OneSignal.init({
+            appId: CFG.ONESIGNAL_APP_ID,
+            safari_web_id: CFG.ONESIGNAL_SAFARI_WEB_ID,
+            // 受信用ファイルはアプリと別フォルダに置いている（GitHub Pages の /futsal-club/ 配下）
+            serviceWorkerPath: 'futsal-club/push/onesignal/OneSignalSDKWorker.js',
+            serviceWorkerParam: { scope: '/futsal-club/push/onesignal/' },
+          });
+          Push.os = OneSignal;
+          OneSignal.Notifications.addEventListener('permissionChange', () => render());
+          OneSignal.User.PushSubscription.addEventListener('change', () => render());
+          Push.link();
+          render();
+        } catch (e) {
+          Push.failed = true;
+          console.warn('OneSignal init failed', e);
+        }
+      });
+    },
+    /** ログイン中のメンバーとこの端末を結びつける */
+    link() {
+      if (Push.os && S.data && S.data.me) Push.os.login(S.data.me.id).catch(e => console.warn(e));
+    },
+    /** ログアウトしたとき：この端末に、そのメンバー宛ての通知が届かないようにする */
+    unlink() {
+      if (Push.os) Push.os.logout().catch(e => console.warn(e));
+    },
+    isIos: () => /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1),
+    isStandalone: () => window.navigator.standalone === true || (window.matchMedia && matchMedia('(display-mode: standalone)').matches),
+    /**
+     * いまの状態：
+     *  'ios-install' … iPhone で、まだホーム画面から開いていない（そのままでは通知を受け取れない）
+     *  'unsupported' … このブラウザは通知に対応していない
+     *  'loading'     … 準備中
+     *  'denied'      … 通知を「ブロック」している（端末の設定から許可が必要）
+     *  'on' / 'off'  … 受け取る／受け取らない
+     */
+    state() {
+      if (Push.isIos() && !Push.isStandalone()) return 'ios-install';
+      if (!('Notification' in window) || !('serviceWorker' in navigator)) return 'unsupported';
+      if (Push.failed) return 'unsupported';
+      if (!Push.os) return 'loading';
+      if (Notification.permission === 'denied') return 'denied';
+      return Push.os.User.PushSubscription.optedIn ? 'on' : 'off';
+    },
+    async enable() {
+      if (!Push.os) return;
+      try {
+        // 通知の許可はボタンを押した操作の中で聞く必要がある（特に iPhone）
+        await Push.os.Notifications.requestPermission();
+        if (Notification.permission === 'granted') {
+          await Push.os.User.PushSubscription.optIn();
+          Push.link();
+          toast('通知をオンにしました🔔');
+        } else if (Notification.permission === 'denied') {
+          alert('通知がブロックされています。端末（ブラウザ）の設定から、このサイトの通知を許可してください。');
+        }
+      } catch (e) { alert('通知をオンにできませんでした：' + e.message); }
+      render();
+    },
+    async disable() {
+      if (!Push.os) return;
+      await Push.os.User.PushSubscription.optOut();
+      toast('通知をオフにしました');
+      render();
+    },
+  };
+
+  /** マイページ・設定に出す「通知」のカード */
+  function pushCard(inSettings) {
+    const st = Push.state();
+    if (!CFG.ONESIGNAL_APP_ID) return '';
+    if (!inSettings && (st === 'on' || st === 'loading' || st === 'unsupported')) return '';
+    if (!inSettings && localLater()) return '';
+    const head = '<h3><i class="fa-regular fa-bell"></i>チーム発表の通知</h3>';
+    let body = '';
+    if (st === 'on') {
+      body = '<p>この端末で通知を受け取ります。参加した日にチームが発表されると届きます。</p>' +
+        '<button class="btn sub sm" onclick="App.pushOff()">通知をオフにする</button>';
+    } else if (st === 'off') {
+      body = '<p>参加した日にチームが発表されたら、この端末に「チームが発表されました！」とお知らせします。</p>' +
+        '<button class="btn" onclick="App.pushOn()"><i class="fa-regular fa-bell"></i> 通知を受け取る</button>';
+    } else if (st === 'ios-install') {
+      body = '<p>iPhoneで通知を受け取るには、先にこのアプリを<b>ホーム画面に追加</b>してください。</p>' +
+        '<ol class="howto"><li>Safariの下にある <i class="fa-solid fa-arrow-up-from-bracket"></i>（共有）をタップ</li>' +
+        '<li>「ホーム画面に追加」→「追加」</li><li>ホーム画面の「フットサル部」アイコンから開いて、ログイン</li>' +
+        '<li>このカードの「通知を受け取る」をタップ</li></ol>';
+    } else if (st === 'denied') {
+      body = '<p>この端末では通知がブロックされています。端末（ブラウザ）の設定で、このサイトの通知を「許可」にしてください。</p>';
+    } else if (st === 'loading') {
+      body = '<p class="muted">通知の準備中です…</p>';
+    } else {
+      body = '<p class="muted">このブラウザは通知に対応していません。Android は Chrome、iPhone は Safari で開いてください。</p>';
+    }
+    const later = inSettings || st === 'denied' ? '' : '<div class="center"><button class="linkish" onclick="App.pushLater()">あとで</button></div>';
+    return '<div class="card push-card">' + head + body + later + '</div>';
+  }
+  const LATER_KEY = 'futsal_push_later';
+  function localLater() {
+    try { const v = localStorage.getItem(LATER_KEY); return v && Date.now() - Number(v) < 7 * 86400000; } catch (e) { return false; } // 「あとで」は1週間だけ隠す
+  }
+
   function clearLogin() {
     S.token = '';
     S.data = null;
@@ -381,6 +496,7 @@
       (me.role === 'owner' ? '<span class="badge owner">オーナー</span>' : me.role === 'admin' ? '<span class="badge admin">管理者</span>' : '') +
       '</div></div><button class="icon-btn2" onclick="App.homeView(\'settings\')" aria-label="設定"><i class="fa-solid fa-gear"></i><small>設定</small></button></div>';
 
+    html += pushCard(false);
     const t = todayStr();
     const todayEv = d.events.filter(e => e.date === t)[0];
     if (todayEv) {
@@ -705,6 +821,7 @@
       '<label class="lbl">今のパスワード</label><input id="pw-old" type="password" autocomplete="current-password">' +
       '<label class="lbl">新しいパスワード</label><input id="pw-new" type="password" autocomplete="new-password">' +
       '<div class="spacer"></div><button class="btn sub" onclick="App.changePassword()">変更する</button></div>' +
+      pushCard(true) +
       '<div class="card"><button class="btn sub" onclick="App.logout()">ログアウト</button></div>';
   }
 
@@ -1151,7 +1268,9 @@
       '<div class="card"><h3><i class="fa-solid fa-id-badge"></i>役職と参加費</h3><p class="muted">参加費を空欄にすると開催日の参加費が適用されます（部長＝0円 など）。</p><div id="titles-box">' +
       D().titles.map(t => titleRow(t.title, t.fee)).join('') + '</div>' +
       '<button class="btn sub sm" onclick="App.addTitleRow()">＋ 行を追加</button><div class="spacer"></div>' +
-      '<button class="btn" onclick="App.saveTitles()">役職を保存</button></div>';
+      '<button class="btn" onclick="App.saveTitles()">役職を保存</button></div>' +
+      '<div class="card"><h3><i class="fa-regular fa-bell"></i>通知のテスト</h3><p class="muted">自分の端末に「テスト通知」を送ります。先にマイページで「通知を受け取る」をオンにしてください。</p>' +
+      '<button class="btn sub" onclick="App.testPush()">自分にテスト通知を送る</button></div>';
   }
   const titleRow = (title, fee) => '<div class="row title-row" style="margin-bottom:6px"><input class="tt-name" placeholder="役職名" value="' + esc(title) + '"><input class="tt-fee" type="number" placeholder="参加費（空欄可）" value="' + (fee === null || fee === undefined ? '' : fee) + '"></div>';
 
@@ -1271,6 +1390,7 @@
         S.token = r.token;
         localStorage.setItem(TOKEN_KEY, r.token);
         localStorage.setItem(LOGIN_DAY_KEY, todayStr());
+        setTimeout(() => Push.link(), 0); // ログインした人とこの端末を結びつける
         S.data = await api('bootstrap');
         S.page = 'home';
         render();
@@ -1281,6 +1401,7 @@
       if (!confirm('ログアウトしますか？')) return;
       try { await api('logout'); } catch (e) { /* 失敗しても手元のログインは消す */ }
       S.homeView = 'main';
+      Push.unlink(); // 自分でログアウトしたときだけ、この端末への通知を止める（日付が変わっての自動ログアウトでは止めない）
       clearLogin();
     },
     changePassword() {
@@ -1332,9 +1453,12 @@
     publish(eid, on) {
       const ev = eventOf(eid);
       const msg = on
-        ? fmtDate(ev.date) + ' のチーム・ビブス・対戦表を、みんなのマイページに配信します。よろしいですか？'
+        ? fmtDate(ev.date) + ' のチーム・ビブス・対戦表を、みんなのマイページに配信します。\n通知をオンにしている参加者には「チームが発表されました！」が届きます。よろしいですか？'
         : '配信を取り下げます。みんなのマイページからチーム・試合情報が消えます。よろしいですか？';
-      if (confirm(msg)) act('publishTeams', { event_id: eid, publish: on }, on ? '配信しました！' : '取り下げました');
+      if (!confirm(msg)) return;
+      act('publishTeams', { event_id: eid, publish: on }).then(ok => {
+        if (ok) toast(on ? '配信しました！' + (S.data.notice ? ' ' + S.data.notice : '') : '取り下げました');
+      });
     },
     makeMatches(eid, format) {
       act('makeMatches', { event_id: eid, format: format, rounds: format === 'league' ? (val('mf-rounds') || 1) : 1 }, FORMAT_LABEL[format] + 'の対戦表をつくりました');
@@ -1353,6 +1477,10 @@
     matchStatus(mid, st) {
       act('setMatchStatus', { match_id: mid, status: st }, st === 'live' ? '試合開始！みんなのマイページに表示されます' : st === 'done' ? '試合終了にしました' : '戻しました');
     },
+    pushOn() { Push.enable(); },
+    pushOff() { if (confirm('この端末で通知を受け取らないようにしますか？')) Push.disable(); },
+    pushLater() { try { localStorage.setItem(LATER_KEY, String(Date.now())); } catch (e) { /* 保存できなくても閉じるだけ */ } render(); },
+    testPush() { act('testPush', {}).then(ok => { if (ok && S.data.notice) toast(S.data.notice); }); },
     ackTeam(eid) { setAcked(eventOf(eid), true); render(); window.scrollTo(0, 0); },
     unackTeam(eid) { setAcked(eventOf(eid), false); render(); window.scrollTo(0, 0); },
     async refresh() {
@@ -1418,10 +1546,11 @@
       localStorage.removeItem(LOGIN_DAY_KEY);
     }
     if (S.token) {
-      try { S.data = await api('bootstrap'); } catch (e) { /* トークン切れならログイン画面へ */ }
+      try { S.data = await api('bootstrap'); Push.link(); } catch (e) { /* トークン切れならログイン画面へ */ }
     }
     if (!S.data) await loadPublic();
     render();
+    Push.init();
   })();
 
   // 開きっぱなしで日をまたいだ場合も、画面に戻ってきたときに確認する

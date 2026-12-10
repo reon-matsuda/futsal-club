@@ -421,3 +421,8 @@ details.sc { margin-top: 8px; }
 .am-st { display: flex; align-items: center; gap: 6px; }
 .am-st .btn { width: auto; }
 .admin-match.live { background: #FFF5F5; border-radius: 12px; padding: 12px 8px; }
+
+/* ----- 通知 ----- */
+.push-card { border: 1.5px dashed var(--coral); }
+.push-card p { margin: 4px 0 10px; font-size: 14px; }
+.howto { margin: 0 0 10px; padding-left: 20px; font-size: 14px; line-height: 1.8; }

@@ -124,6 +124,7 @@ const API = {
   publishTeams: req => publishTeams_(req),
   moveMember: req => moveMember_(req),
   makeMatches: req => makeMatches_(req),
+  testPush: req => testPush_(req),
   endStage: req => endStage_(req),
   setMatchStatus: req => setMatchStatus_(req),
   saveScore: req => saveScore_(req),
@@ -857,7 +858,73 @@ function publishTeams_(req) {
   }
   if (!readAll_('Teams').some(t => t.event_id === ev.id)) throw new Error('先にチーム分けをしてください');
   update_('Events', ev._row, { published_at: now_() });
-  return buildData_(me);
+  const notice = notifyTeamsPublished_(ev);
+  return Object.assign(buildData_(me), { notice: notice });
+}
+
+// =====================================================================
+//  通知（OneSignal の Webプッシュ）
+//   ・送信用の APIキー は「プロジェクトの設定 → スクリプト プロパティ」の ONESIGNAL_API_KEY に保存する
+//     （コードに書くと GitHub に公開されてしまうため）
+//   ・宛先は「アプリのメンバーID」。メンバーが「通知を受け取る」を押した端末にだけ届く
+// =====================================================================
+const ONESIGNAL_APP_ID = '805be437-256b-43b9-9e40-0278ab12dd6f';
+const SITE_URL = 'https://reon-matsuda.github.io/futsal-club/';
+
+/** OneSignal に1通送る。成功すれば true（APIキー未設定・失敗なら false。配信そのものは止めない） */
+function sendPush_(memberIds, heading, message) {
+  const key = PropertiesService.getScriptProperties().getProperty('ONESIGNAL_API_KEY');
+  if (!key || !memberIds.length) return false;
+  const res = UrlFetchApp.fetch('https://api.onesignal.com/notifications?c=push', {
+    method: 'post',
+    contentType: 'application/json',
+    headers: { Authorization: 'Key ' + key },
+    payload: JSON.stringify({
+      app_id: ONESIGNAL_APP_ID,
+      target_channel: 'push',
+      include_aliases: { external_id: memberIds },
+      // en は必須（端末の言語が日本語以外のときに表示される）。同じ文面を入れておく
+      headings: { en: heading, ja: heading },
+      contents: { en: message, ja: message },
+      url: SITE_URL,
+    }),
+    muteHttpExceptions: true,
+  });
+  const ok = res.getResponseCode() < 300;
+  if (!ok) console.warn('OneSignal error ' + res.getResponseCode() + ': ' + res.getContentText());
+  return ok;
+}
+
+/** チーム配信のお知らせ：チームごとに「あなたは Bチーム・ビブス黄色」と送る */
+function notifyTeamsPublished_(ev) {
+  if (!PropertiesService.getScriptProperties().getProperty('ONESIGNAL_API_KEY')) return '（通知は未設定です）';
+  const going = new Set(readAll_('Attendance').filter(a => a.event_id === ev.id && a.status === 'yes').map(a => a.member_id));
+  const teams = {};
+  readAll_('Teams').filter(t => t.event_id === ev.id && going.has(t.member_id)).forEach(t => {
+    (teams[t.team_key] = teams[t.team_key] || { bib: t.bib_color, ids: [] }).ids.push(t.member_id);
+  });
+  const md = String(ev.date).slice(5).replace('-', '/').replace(/^0/, '');
+  let sent = 0, failed = 0;
+  Object.keys(teams).sort().forEach(key => {
+    const t = teams[key];
+    const ok = (() => {
+      try {
+        return sendPush_(t.ids, 'チームが発表されました！',
+          md + ' あなたは ' + key + 'チーム' + (t.bib ? '・ビブスは「' + t.bib + '」' : '') + 'です⚽ マイページで確認してください');
+      } catch (e) { console.warn(e); return false; }
+    })();
+    if (ok) sent += t.ids.length; else failed++;
+  });
+  return failed ? '（通知の送信に失敗したチームがあります）' : '（参加者 ' + sent + '人に通知を送りました。通知をオンにしている人に届きます）';
+}
+
+/** 管理者が自分にテスト通知を送る */
+function testPush_(req) {
+  const me = auth_(req, 'admin');
+  if (!PropertiesService.getScriptProperties().getProperty('ONESIGNAL_API_KEY')) throw new Error('通知のAPIキーがまだ設定されていません（スクリプト プロパティ ONESIGNAL_API_KEY）');
+  const ok = sendPush_([me.id], 'テスト通知', 'フットサル部アプリからのテスト通知です🔔');
+  if (!ok) throw new Error('送信に失敗しました。Apps Script の実行ログを確認してください');
+  return Object.assign(buildData_(me), { notice: 'テスト通知を送りました。数秒で届きます' });
 }
 
 function moveMember_(req) {
