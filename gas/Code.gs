@@ -141,8 +141,24 @@ const API = {
 // =====================================================================
 //  シート操作ヘルパー
 // =====================================================================
+/**
+ * データベースのスプレッドシートを開く。
+ * スプレッドシートに紐づいたスクリプトなら getActiveSpreadsheet() で取れるが、
+ * 単独のスクリプトとして作られた場合は null になるので、PrivateData.gs の SPREADSHEET_ID で開く。
+ */
+let ss__ = null;
+function ss_() {
+  if (ss__) return ss__;
+  ss__ = SpreadsheetApp.getActiveSpreadsheet();
+  if (!ss__) {
+    if (typeof SPREADSHEET_ID === 'undefined' || !SPREADSHEET_ID) throw new Error('SPREADSHEET_ID が設定されていません（PrivateData.gs）');
+    ss__ = SpreadsheetApp.openById(SPREADSHEET_ID);
+  }
+  return ss__;
+}
+
 function sheet_(name) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const ss = ss_();
   let sh = ss.getSheetByName(name);
   if (!sh) {
     sh = ss.insertSheet(name);
