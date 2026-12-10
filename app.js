@@ -11,6 +11,7 @@
 
   const GAS_URL = (window.APP_CONFIG || {}).GAS_URL;
   const TOKEN_KEY = 'futsal_club_token';
+  const LOGIN_DAY_KEY = 'futsal_club_login_day'; // ログインした日（日付が変わったら再ログイン）
   const WD = '日月火水木金土';
 
   // ビブスの色名 → 画面に出す色
@@ -120,6 +121,7 @@
     S.token = '';
     S.data = null;
     localStorage.removeItem(TOKEN_KEY);
+    localStorage.removeItem(LOGIN_DAY_KEY);
     S.recordFy = null;
     if (!S.pub) loadPublic().then(render);
     render();
@@ -368,9 +370,15 @@
   function joinButton(ev, label) {
     return '<button class="btn ok big-btn" onclick="App.rsvp(\'' + ev.id + '\',\'yes\')">' + (label || '参加する') + '</button>';
   }
+  /** 初参加で0円になっている参加か（支払い前だけ） */
+  const isFirstFree = a => a && a.fee_note === 'first' && !a.paid;
+
+  /** 参加費の下の小さなリンク：「参加を取り消す」と、初参加の人には「初参加ではない」 */
   function cancelLink(ev, a) {
-    return ev.status === 'open' && !a.paid
-      ? '<div class="center"><button class="linkish" onclick="App.cancelJoin(\'' + ev.id + '\')">参加を取り消す</button></div>' : '';
+    const links = [];
+    if (ev.status === 'open' && !a.paid) links.push('<button class="linkish" onclick="App.cancelJoin(\'' + ev.id + '\')">参加を取り消す</button>');
+    if (isFirstFree(a)) links.push('<button class="linkish" onclick="App.notFirst()">初参加ではない</button>');
+    return links.length ? '<div class="center link-row">' + links.join('') + '</div>' : '';
   }
 
   /** 当日の表示：参加ボタン → 参加費 → チーム → 試合 */
@@ -388,8 +396,11 @@
     html += '</div>';
 
     // 本日の参加費
-    html += '<div class="card fee-card"><div class="muted">本日の参加費</div><div class="fee-big">' + yen(mine.fee) + '</div>' +
-      (mine.paid ? '<span class="badge ok">支払い済み</span>' : mine.fee ? '<span class="badge warn">未払い：受付で支払ってください</span>' : '<span class="badge">無料</span>') +
+    html += '<div class="card fee-card"><div class="muted">本日の参加費</div>' +
+      (isFirstFree(mine)
+        ? '<div class="fee-first">🎉 初参加の為0円です！</div>'
+        : '<div class="fee-big">' + yen(mine.fee) + '</div>' +
+          (mine.paid ? '<span class="badge ok">支払い済み</span>' : mine.fee ? '<span class="badge warn">未払い：受付で支払ってください</span>' : '<span class="badge">無料</span>')) +
       cancelLink(ev, mine) + '</div>';
 
     // 本日のチーム
@@ -427,7 +438,7 @@
       '<div class="event-date">' + fmtDate(ev.date, true) + statusBadge(ev) + '</div>' +
       '<div class="muted" style="margin-top:4px">' + eventInfoLine(ev) + '　参加予定 ' + attendeesOf(ev.id).length + '人</div>' +
       (ev.note ? '<div style="margin-top:6px;font-size:14px">' + esc(ev.note) + '</div>' : '');
-    if (going) html += '<div class="spacer"></div><div class="center"><span class="badge ok">✅ 参加予定（参加費 ' + yen(mine.fee) + '）</span></div>' + cancelLink(ev, mine);
+    if (going) html += '<div class="spacer"></div><div class="center"><span class="badge ok">✅ 参加予定（' + (isFirstFree(mine) ? '初参加の為0円です！' : '参加費 ' + yen(mine.fee)) + '）</span></div>' + cancelLink(ev, mine);
     else if (ev.status === 'open') html += '<div class="spacer"></div>' + joinButton(ev, '参加する') + '<p class="muted center">当日マイページから押してもOKです</p>';
     return html + '</div>';
   }
@@ -839,7 +850,8 @@
 
   function attRow(ev, m, a) {
     const yes = a && a.status === 'yes';
-    return '<div class="att-row"><div>' + nameTag(m.id) + (m.title ? '<span class="badge">' + esc(m.title) + '</span>' : '') + (m.hasAccount === false ? '<span class="badge gray">未登録</span>' : '') + '</div>' +
+    return '<div class="att-row"><div>' + nameTag(m.id) + (m.title ? '<span class="badge">' + esc(m.title) + '</span>' : '') +
+      (yes && a.fee_note === 'first' ? '<span class="badge first">初参加</span>' : '') + (m.hasAccount === false ? '<span class="badge gray">未登録</span>' : '') + '</div>' +
       '<button class="toggle ' + (yes ? 'on' : '') + '" onclick="App.setAttendance(\'' + ev.id + '\',\'' + m.id + '\',' + (yes ? "'no'" : "'yes'") + ')">' + (yes ? '参加' : a ? '不参加' : '未回答') + '</button>' +
       (yes ? '<input type="number" inputmode="numeric" value="' + a.fee + '" onchange="App.setFee(\'' + a.id + '\',this.value)">' +
              '<button class="toggle ' + (a.paid ? 'paid' : '') + '" onclick="App.setPaid(\'' + a.id + '\',' + !a.paid + ')">' + (a.paid ? '支払済' : '未払い') + '</button>'
@@ -917,6 +929,20 @@
   }
 
   // ----- メンバー -----
+  /**
+   * 管理画面での初参加の状態：
+   *  'first' … 参加履歴もチーム分け実績も無く、次の参加が0円になる人
+   *  'off'   … 管理者または本人が初参加扱いを外した人（まだ履歴が無い人だけ表示）
+   *  ''      … 履歴があるので関係なし
+   */
+  function firstStatus(m) {
+    const d = D(), t = todayStr();
+    const hasPast = d.attendance.some(a => a.member_id === m.id && a.status === 'yes' && (eventOf(a.event_id) || {}).date < t) ||
+      d.history.some(h => h.member_id === m.id);
+    if (hasPast) return '';
+    return m.not_first ? 'off' : 'first';
+  }
+
   function adminMembers() {
     const d = D(), me = d.me, isOwner = me.role === 'owner';
     const list = d.members.slice().sort((a, b) => (b.active - a.active) || a.name.localeCompare(b.name, 'ja'));
@@ -935,6 +961,9 @@
         (m.birth_year ? '<span class="badge gray">' + (THIS_YEAR - m.birth_year) + '歳</span>' : '') +
         (m.title_pending ? '<span class="badge warn">「' + esc(m.title_pending) + '」承認待ち</span>' : '') + '</div>' +
         '<label style="flex:0 0 auto;font-size:12px"><input type="checkbox" style="width:auto"' + (m.active ? ' checked' : '') + ' onchange="App.updateMember(\'' + m.id + '\',{active:this.checked})"> 在籍</label></div>' +
+        (firstStatus(m) ? '<div class="first-line"><span class="badge first">' + (firstStatus(m) === 'first' ? '初参加（0円）対象' : '初参加扱いを外し済み') + '</span>' +
+          '<button class="linkish" style="margin:0" onclick="App.updateMember(\'' + m.id + '\',{not_first:' + (firstStatus(m) === 'first') + '})">' +
+          (firstStatus(m) === 'first' ? '初参加を外す（昔参加したことがある人）' : '初参加に戻す') + '</button></div>' : '') +
         '<div class="grid">' +
         '<select onchange="App.updateMember(\'' + m.id + '\',{gender:this.value})">' + ['男', '女'].map(g => '<option' + (m.gender === g ? ' selected' : '') + '>' + g + '</option>').join('') + (m.gender ? '' : '<option selected value="">性別?</option>') + '</select>' +
         '<select onchange="App.updateMember(\'' + m.id + '\',{level:this.value})">' + LEVELS.map(l => '<option value="' + l[0] + '"' + (m.level === l[0] ? ' selected' : '') + '>熟練度★' + l[0] + '</option>').join('') + '</select>' +
@@ -1071,6 +1100,10 @@
       if (!confirm(m.name + ' さんの「' + m.title_pending + '」を' + (ok ? '承認' : '却下') + 'しますか？')) return;
       act('approveTitle', { member_id: id, approve: ok }, ok ? '承認しました' : '却下しました');
     },
+    notFirst() {
+      if (!confirm('初参加ではない（前に参加したことがある）ですか？\n参加費が通常の金額に戻ります。')) return;
+      act('declareNotFirst', {}, '参加費を通常の金額に戻しました');
+    },
     cancelJoin(eid) { if (confirm('参加を取り消しますか？')) act('rsvp', { event_id: eid, status: 'no' }, '参加を取り消しました'); },
     addGoal(mid, memberId, delta) { act('addGoal', { match_id: mid, member_id: memberId, delta: delta }, delta > 0 ? 'ゴールを記録しました' : '取り消しました'); },
 
@@ -1082,6 +1115,7 @@
         const r = await api(reg ? 'register' : 'login', payload);
         S.token = r.token;
         localStorage.setItem(TOKEN_KEY, r.token);
+        localStorage.setItem(LOGIN_DAY_KEY, todayStr());
         S.data = await api('bootstrap');
         S.page = 'home';
         render();
@@ -1198,10 +1232,26 @@
       $('#app').innerHTML = '<div class="card">config.js に GAS のURLを設定してください。</div>';
       return;
     }
+    // 日付が変わっていたら、ログインをやり直してもらう（サーバー側でも翌0時で期限切れになる）
+    if (S.token && localStorage.getItem(LOGIN_DAY_KEY) !== todayStr()) {
+      S.token = '';
+      localStorage.removeItem(TOKEN_KEY);
+      localStorage.removeItem(LOGIN_DAY_KEY);
+    }
     if (S.token) {
       try { S.data = await api('bootstrap'); } catch (e) { /* トークン切れならログイン画面へ */ }
     }
     if (!S.data) await loadPublic();
     render();
   })();
+
+  // 開きっぱなしで日をまたいだ場合も、画面に戻ってきたときに確認する
+  function checkDayChange() {
+    if (S.token && localStorage.getItem(LOGIN_DAY_KEY) !== todayStr()) {
+      clearLogin();
+      toast('日付が変わったので、もう一度ログインしてください');
+    }
+  }
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) checkDayChange(); });
+  window.addEventListener('focus', checkDayChange);
 })();

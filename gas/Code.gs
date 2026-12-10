@@ -10,17 +10,17 @@
 
 // ===== 設定 =====
 // 旧シートのID・メンバー名入りの実績データは PrivateData.gs にあります（GitHubには上げないファイル）
-const SESSION_DAYS = 180;       // ログイン状態を保つ日数
+// ログインはその日の24時まで（日をまたいだら再ログイン）
 const TZ = 'Asia/Tokyo';
 
 // ===== シート定義（1行目が見出し。列を増やすときはここに追記するだけ） =====
 const SCHEMA = {
   // level＝熟練度(1〜5)  birth_year＝生まれ年（年齢は毎年変わるので生まれ年で保存し、表示や計算のときに年齢へ換算）
-  Members:    ['id', 'name', 'pass_hash', 'salt', 'gender', 'level', 'title', 'role', 'active', 'created_at', 'birth_year', 'avatar', 'title_pending'],
+  Members:    ['id', 'name', 'pass_hash', 'salt', 'gender', 'level', 'title', 'role', 'active', 'created_at', 'birth_year', 'avatar', 'title_pending', 'not_first'],
   Sessions:   ['token', 'member_id', 'expires_at'],
   // published_at：チーム・対戦表をメンバーに配信した日時（空＝下書き。管理者にしか見えない）
   Events:     ['id', 'date', 'start_time', 'place', 'fee_default', 'status', 'format', 'note', 'created_at', 'published_at'],
-  Attendance: ['id', 'event_id', 'member_id', 'status', 'fee', 'paid', 'paid_at', 'updated_at'],
+  Attendance: ['id', 'event_id', 'member_id', 'status', 'fee', 'paid', 'paid_at', 'updated_at', 'fee_note'],
   Teams:      ['event_id', 'team_key', 'bib_color', 'member_id'],
   Matches:    ['id', 'event_id', 'type', 'round', 'slot', 'home', 'away', 'home_score', 'away_score',
                'home_pk', 'away_pk', 'youtube_url', 'next_match_id', 'next_side', 'updated_at'],
@@ -111,6 +111,7 @@ const API = {
 
   // --- メンバー本人 ---
   rsvp: req => rsvp_(req),
+  declareNotFirst: req => declareNotFirst_(req),
 
   // --- 管理者 ---
   saveEvent: req => saveEvent_(req),
@@ -249,7 +250,9 @@ function hash_(password, salt) {
 
 function createSession_(memberId) {
   const token = Utilities.getUuid() + Utilities.getUuid().slice(0, 8);
-  const exp = new Date(Date.now() + SESSION_DAYS * 86400000).toISOString();
+  // 期限は「日本時間の翌日0時」。日付が変わるとこのトークンは使えなくなる
+  const today = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd');
+  const exp = new Date(new Date(today + 'T00:00:00+09:00').getTime() + 86400000).toISOString();
   // 期限切れセッションの掃除も兼ねる
   deleteWhere_('Sessions', s => new Date(s.expires_at) < new Date());
   append_('Sessions', { token: token, member_id: memberId, expires_at: exp });
@@ -426,11 +429,15 @@ function approveTitle_(req) {
 /** 役職が変わったとき、今日以降・未払いの参加費を新しい役職で計算し直す */
 function recalcUpcomingFees_(member) {
   const today = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd');
-  const events = readAll_('Events');
-  readAll_('Attendance').forEach(a => {
+  const ctx = feeCtx_();
+  ctx.attendance.forEach(a => {
     if (a.member_id !== member.id || a.status !== 'yes' || bool_(a.paid)) return;
-    const ev = events.find(e => e.id === a.event_id);
-    if (ev && ev.date >= today) update_('Attendance', a._row, { fee: feeFor_(member, ev) });
+    const ev = ctx.events.find(e => e.id === a.event_id);
+    if (!ev || ev.date < today) return;
+    const f = feeInfo_(member, ev, ctx);
+    if (Number(a.fee) !== f.fee || String(a.fee_note || '') !== f.note) {
+      update_('Attendance', a._row, { fee: f.fee, fee_note: f.note });
+    }
   });
 }
 
@@ -473,6 +480,7 @@ function buildData_(me) {
       o.level = Number(m.level) || LEVEL_DEFAULT;
       o.birth_year = num_(m.birth_year);
       o.title_pending = m.title_pending || '';
+      o.not_first = bool_(m.not_first);
     }
     return o;
   });
@@ -481,6 +489,7 @@ function buildData_(me) {
     if (admin || a.member_id === me.id) { // お金の情報は本人と管理者だけ
       o.fee = Number(a.fee) || 0;
       o.paid = bool_(a.paid);
+      o.fee_note = a.fee_note || '';
     }
     return o;
   });
@@ -496,7 +505,8 @@ function buildData_(me) {
   return {
     me: { id: me.id, name: me.name, gender: me.gender, title: me.title, role: me.role, isAdmin: admin,
           level: Number(me.level) || LEVEL_DEFAULT, birth_year: num_(me.birth_year),
-          created_at: String(me.created_at || '').slice(0, 10), avatar: me.avatar || '', title_pending: me.title_pending || '' },
+          created_at: String(me.created_at || '').slice(0, 10), avatar: me.avatar || '', title_pending: me.title_pending || '',
+          not_first: bool_(me.not_first) },
     members: members,
     events: events.map(e => Object.assign(strip_(e), { fee_default: num_(e.fee_default) })),
     attendance: attendance,
@@ -519,12 +529,41 @@ function getEvent_(id) {
   return ev;
 }
 
-/** 参加費の決め方：役職に金額が設定されていればそれ、なければ開催日の参加費、なければ既定値 */
-function feeFor_(member, ev) {
-  const t = readAll_('Titles').find(x => member.title && x.title === member.title);
-  if (t && num_(t.fee) !== null) return Number(t.fee);
-  if (num_(ev.fee_default) !== null) return Number(ev.fee_default);
-  return getSettings_().default_fee;
+/** 参加費の計算に使うシートをまとめて読む（何度も読み直さないため） */
+function feeCtx_() {
+  return {
+    titles: readAll_('Titles'), settings: getSettings_(), events: readAll_('Events'),
+    attendance: readAll_('Attendance'), history: readAll_('TeamHistory'),
+  };
+}
+
+/**
+ * 初参加かどうか：「初参加ではない」が付いておらず、
+ * その開催日より前に「参加」の記録もチーム分け実績も無い人
+ */
+function isFirst_(member, ev, ctx) {
+  if (bool_(member.not_first)) return false;
+  const dateOf = {};
+  ctx.events.forEach(e => { dateOf[e.id] = e.date; });
+  const before = d => d && String(d) < ev.date;
+  if (ctx.attendance.some(a => a.member_id === member.id && a.status === 'yes' && a.event_id !== ev.id && before(dateOf[a.event_id]))) return false;
+  if (ctx.history.some(h => h.member_id === member.id && before(String(h.date).slice(0, 10)))) return false;
+  return true;
+}
+
+/**
+ * 参加費の決め方：役職に金額が設定されていればそれ、なければ開催日の参加費、なければ既定値。
+ * ただし初参加の人は 0円（note: 'first'）。役職ですでに0円の人は役職のほうを優先する
+ */
+function feeInfo_(member, ev, ctx) {
+  ctx = ctx || feeCtx_();
+  let fee;
+  const t = ctx.titles.find(x => member.title && x.title === member.title);
+  if (t && num_(t.fee) !== null) fee = Number(t.fee);
+  else if (num_(ev.fee_default) !== null) fee = Number(ev.fee_default);
+  else fee = ctx.settings.default_fee;
+  if (fee > 0 && isFirst_(member, ev, ctx)) return { fee: 0, note: 'first' };
+  return { fee: fee, note: '' };
 }
 
 function upsertAttendance_(ev, member, status) {
@@ -532,14 +571,20 @@ function upsertAttendance_(ev, member, status) {
   const cur = rows.find(a => a.event_id === ev.id && a.member_id === member.id);
   if (cur) {
     const patch = { status: status, updated_at: now_() };
-    if (status === 'yes' && !bool_(cur.paid)) patch.fee = feeFor_(member, ev); // 未払いなら最新の役職で再計算
+    if (status === 'yes' && !bool_(cur.paid)) { // 未払いなら最新の役職・初参加判定で再計算
+      const f = feeInfo_(member, ev);
+      patch.fee = f.fee; patch.fee_note = f.note;
+    }
     update_('Attendance', cur._row, patch);
   } else {
+    const f = status === 'yes' ? feeInfo_(member, ev) : { fee: 0, note: '' };
     append_('Attendance', {
       id: newId_('A'), event_id: ev.id, member_id: member.id, status: status,
-      fee: status === 'yes' ? feeFor_(member, ev) : 0, paid: false, paid_at: '', updated_at: now_(),
+      fee: f.fee, fee_note: f.note, paid: false, paid_at: '', updated_at: now_(),
     });
   }
+  // 参加・取り消しで「どの回が初参加か」が変わるので、ほかの回の参加費も見直す
+  recalcUpcomingFees_(member);
 }
 
 function rsvp_(req) {
@@ -548,6 +593,15 @@ function rsvp_(req) {
   if (ev.status !== 'open') throw new Error('この開催日の受付は締め切られています');
   upsertAttendance_(ev, me, req.status === 'yes' ? 'yes' : 'no');
   return buildData_(me);
+}
+
+/** 本人が「初参加ではない」と申告 → 初参加扱いを外して参加費を通常に戻す */
+function declareNotFirst_(req) {
+  const me = auth_(req);
+  update_('Members', me._row, { not_first: true });
+  const m = Object.assign({}, me, { not_first: true });
+  recalcUpcomingFees_(m);
+  return buildData_(m);
 }
 
 function setAttendance_(req) {
@@ -564,7 +618,10 @@ function setPayment_(req) {
   const a = readAll_('Attendance').find(x => x.id === req.attendance_id);
   if (!a) throw new Error('出欠データが見つかりません');
   const patch = {};
-  if (req.fee !== undefined) patch.fee = Number(req.fee) || 0;
+  if (req.fee !== undefined) {
+    patch.fee = Number(req.fee) || 0;
+    patch.fee_note = ''; // 手で金額を決めたら「初参加」の注記は外す
+  }
   if (req.paid !== undefined) {
     patch.paid = !!req.paid;
     patch.paid_at = req.paid ? now_() : '';
@@ -979,8 +1036,9 @@ function updateMember_(req) {
     if (m.role === 'owner' && !p.active) throw new Error('オーナーは無効にできません');
     patch.active = !!p.active;
   }
+  if (p.not_first !== undefined) patch.not_first = !!p.not_first; // 管理者が初参加扱いを外す／戻す
   update_('Members', m._row, patch);
-  if (patch.title !== undefined) recalcUpcomingFees_(Object.assign({}, m, patch));
+  if (patch.title !== undefined || patch.not_first !== undefined) recalcUpcomingFees_(Object.assign({}, m, patch));
   return buildData_(me);
 }
 
@@ -1020,6 +1078,8 @@ function mergeMembers_(req) {
   readAll_('TeamHistory').filter(h => h.member_id === fromId).forEach(h => update_('TeamHistory', h._row, { member_id: intoId }));
   deleteWhere_('Sessions', s => s.member_id === fromId);
   deleteWhere_('Members', m => m.id === fromId);
+  const into = readAll_('Members').find(m => m.id === intoId);
+  if (into) recalcUpcomingFees_(into); // 履歴がつながったので初参加判定をやり直す
   return buildData_(me);
 }
 
