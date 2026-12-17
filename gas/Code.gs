@@ -66,6 +66,7 @@ function doPost(e) {
     const lock = LockService.getScriptLock();
     lock.waitLock(20000);
     try {
+      resetCache_(); // 前のリクエストの読み込みメモは使わない（ロックを取った後なので最新の状態から読む）
       res = { ok: true, data: fn(req) };
     } finally {
       lock.releaseLock();
@@ -106,6 +107,7 @@ const API = {
   login: req => login_(req),
   logout: req => { deleteWhere_('Sessions', s => s.token === req.token); return true; },
   bootstrap: req => buildData_(auth_(req)),
+  batch: req => batch_(req),
   changePassword: req => changePassword_(req),
   updateMyProfile: req => updateMyProfile_(req),
   setAvatar: req => setAvatar_(req),
@@ -124,6 +126,11 @@ const API = {
   publishTeams: req => publishTeams_(req),
   moveMember: req => moveMember_(req),
   makeMatches: req => makeMatches_(req),
+  saveTeams: req => saveTeams_(req),
+  saveMatches: req => saveMatches_(req),
+  addMatch: req => addMatch_(req),
+  deleteMatch: req => deleteMatch_(req),
+  importHistoryTeams: req => importHistoryTeams_(req),
   testPush: req => testPush_(req),
   endStage: req => endStage_(req),
   setMatchStatus: req => setMatchStatus_(req),
@@ -153,6 +160,47 @@ const API = {
  * 単独のスクリプトとして作られた場合は null になるので、PrivateData.gs の SPREADSHEET_ID で開く。
  */
 let ss__ = null;
+// =====================================================================
+//  まとめて送る（batch）
+//   画面側は操作をすぐ画面に反映し、送信待ちに貯めて数秒ごとにまとめて送ってくる。
+//   ・1件ずつ順番に実行し、失敗した操作は理由を返す（ほかの操作は続ける）
+//   ・各操作には受付番号（opid）が付いている。通信が切れて同じものが再送されても二重に実行しない
+//   ・画面データは最後に1回だけ作って返す
+// =====================================================================
+const BATCHABLE = {
+  rsvp: 1, declareNotFirst: 1, updateMyProfile: 1, setAvatar: 1,
+  setAttendance: 1, setPayment: 1, saveEvent: 1, deleteEvent: 1,
+  saveTeams: 1, moveMember: 1, saveMatches: 1, addMatch: 1, deleteMatch: 1, endStage: 1, setMatchStatus: 1,
+  saveScore: 1, addGoal: 1, setYoutube: 1, importHistoryTeams: 1,
+  saveLedger: 1, deleteLedger: 1, addMember: 1, updateMember: 1, approveTitle: 1, saveSettings: 1, saveTitles: 1,
+};
+
+function batch_(req) {
+  const me = auth_(req);
+  const ops = Array.isArray(req.ops) ? req.ops.slice(0, 200) : [];
+  const store = typeof CacheService !== 'undefined' ? CacheService.getScriptCache() : null;
+  const done = [], errors = [];
+  BATCH_ = true;
+  try {
+    ops.forEach(op => {
+      const key = op.opid ? 'op:' + me.id + ':' + op.opid : '';
+      if (key && store && store.get(key)) { done.push(op.opid); return; } // 受付済み（再送）なので何もしない
+      try {
+        if (!BATCHABLE[op.action]) throw new Error('まとめて送れない操作です：' + op.action);
+        API[op.action](Object.assign({}, op, { token: req.token }));
+      } catch (e) {
+        errors.push({ opid: op.opid, action: op.action, error: e.message });
+      }
+      if (key && store) store.put(key, '1', 21600); // 6時間は「受付済み」として覚えておく
+      done.push(op.opid);
+    });
+  } finally {
+    BATCH_ = false;
+  }
+  const fresh = readAll_('Members').find(m => m.id === me.id) || me;
+  return { data: buildData_(fresh), done: done, errors: errors };
+}
+
 function ss_() {
   if (ss__) return ss__;
   ss__ = SpreadsheetApp.getActiveSpreadsheet();
@@ -163,7 +211,23 @@ function ss_() {
   return ss__;
 }
 
+// ---------------------------------------------------------------------
+//  読み込みメモ：1回のリクエストの中では、同じシートを何度も読みに行かない
+//   スプレッドシートの読み書きは Apps Script でいちばん遅い処理。
+//   読んだ結果をメモしておき、書き込んだときはメモも一緒に書き換えて、常に「シートと同じ中身」を保つ
+// ---------------------------------------------------------------------
+let CACHE_ = {}, SHEETS_ = {};
+function resetCache_() { CACHE_ = {}; SHEETS_ = {}; }
+/** シートに書いたあと読み直したときと同じ形（文字列）にそろえる */
+function cell_(v) {
+  if (v === undefined || v === null) return '';
+  if (v === true) return 'TRUE';
+  if (v === false) return 'FALSE';
+  return typeof v === 'number' ? String(v) : v;
+}
+
 function sheet_(name) {
+  if (SHEETS_[name]) return SHEETS_[name];
   const ss = ss_();
   let sh = ss.getSheetByName(name);
   if (!sh) {
@@ -173,6 +237,7 @@ function sheet_(name) {
     sh.getRange(1, 1, 1, SCHEMA[name].length).setValues([SCHEMA[name]]).setFontWeight('bold').setBackground('#ffd8a8');
     sh.setFrozenRows(1);
   }
+  SHEETS_[name] = sh;
   return sh;
 }
 
@@ -185,17 +250,20 @@ function normalize_(v) {
 }
 
 function readAll_(name) {
-  const sh = sheet_(name);
-  const last = sh.getLastRow();
-  if (last < 2) return [];
-  const cols = SCHEMA[name];
-  return sh.getRange(2, 1, last - 1, cols.length).getValues()
-    .map((r, i) => {
-      const o = { _row: i + 2 };
-      cols.forEach((c, j) => { o[c] = normalize_(r[j]); });
-      return o;
-    })
-    .filter(o => cols.some(c => o[c] !== ''));
+  if (!CACHE_[name]) {
+    const sh = sheet_(name);
+    const last = sh.getLastRow();
+    const cols = SCHEMA[name];
+    CACHE_[name] = last < 2 ? [] : sh.getRange(2, 1, last - 1, cols.length).getValues()
+      .map((r, i) => {
+        const o = { _row: i + 2 };
+        cols.forEach((c, j) => { o[c] = normalize_(r[j]); });
+        return o;
+      })
+      .filter(o => cols.some(c => o[c] !== ''));
+  }
+  // 呼び出し側が書き換えてもメモが壊れないよう、1行ずつコピーして渡す
+  return CACHE_[name].map(o => Object.assign({}, o));
 }
 
 function rowOf_(name, obj) {
@@ -209,18 +277,29 @@ function append_(name, obj) {
 function appendMany_(name, objs) {
   if (!objs.length) return;
   const sh = sheet_(name);
-  sh.getRange(sh.getLastRow() + 1, 1, objs.length, SCHEMA[name].length)
+  const start = sh.getLastRow() + 1;
+  sh.getRange(start, 1, objs.length, SCHEMA[name].length)
     .setNumberFormat('@')
     .setValues(objs.map(o => rowOf_(name, o)));
+  if (CACHE_[name]) {
+    objs.forEach((o, i) => {
+      const r = { _row: start + i };
+      SCHEMA[name].forEach(c => { r[c] = cell_(o[c]); });
+      CACHE_[name].push(r);
+    });
+  }
 }
 
 function update_(name, row, patch) {
   const cols = SCHEMA[name];
   const sh = sheet_(name);
   const range = sh.getRange(row, 1, 1, cols.length);
-  const cur = range.getValues()[0];
+  // メモに行があれば、シートを読みに行かずにそこから1行を組み立てる（読み込み1回ぶん速い）
+  const memo = CACHE_[name] && CACHE_[name].find(o => o._row === row);
+  const cur = memo ? cols.map(c => memo[c]) : range.getValues()[0];
   cols.forEach((c, j) => { if (patch[c] !== undefined) cur[j] = patch[c] === null ? '' : patch[c]; });
   range.setValues([cur]);
+  if (memo) cols.forEach((c, j) => { memo[c] = cell_(cur[j]); });
 }
 
 /** 条件に合う行を削除（残す行だけを書き戻す方式。1行ずつ deleteRow するより速い） */
@@ -232,14 +311,11 @@ function deleteWhere_(name, pred) {
   const n = SCHEMA[name].length;
   sh.getRange(2, 1, Math.max(sh.getLastRow() - 1, 1), n).clearContent();
   if (keep.length) sh.getRange(2, 1, keep.length, n).setValues(keep.map(o => rowOf_(name, o)));
+  CACHE_[name] = keep.map((o, i) => Object.assign(o, { _row: i + 2 })); // 詰めたあとの行番号でメモを作り直す
 }
 
-function newId_(prefix) {
-  return prefix + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-}
 function now_() { return Utilities.formatDate(new Date(), TZ, "yyyy-MM-dd'T'HH:mm:ss"); }
 function bool_(v) { return v === true || String(v).toUpperCase() === 'TRUE'; }
-function num_(v) { return (v === '' || v === null || v === undefined) ? null : Number(v); }
 
 // =====================================================================
 //  認証
@@ -506,7 +582,9 @@ function strip_(o) {
   return c;
 }
 
+let BATCH_ = false; // まとめて処理中は、1件ごとに画面データを作らない（最後に1回だけ作る）
 function buildData_(me) {
+  if (BATCH_) return null;
   const admin = isAdmin_(me);
   const members = readAll_('Members').map(m => {
     const o = {
@@ -533,7 +611,9 @@ function buildData_(me) {
   });
   // チーム・試合・得点は「配信済み」の開催日の分だけ一般メンバーに送る（下書きは管理者だけ）
   const events = readAll_('Events');
-  const hidden = new Set(admin ? [] : events.filter(e => !e.published_at).map(e => e.id));
+  // 過去の開催日（後から入力した記録など）は配信しなくても見える。今日以降の下書きだけ隠す
+  const today = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd');
+  const hidden = new Set(admin ? [] : events.filter(e => !e.published_at && String(e.date) >= today).map(e => e.id));
   const visible = r => !hidden.has(r.event_id);
   const matches = readAll_('Matches').filter(visible).map(m => Object.assign(strip_(m), {
     round: Number(m.round) || 1, slot: Number(m.slot) || 0,
@@ -611,7 +691,7 @@ function feeInfo_(member, ev, ctx) {
   return { fee: fee, note: '' };
 }
 
-function upsertAttendance_(ev, member, status) {
+function upsertAttendance_(ev, member, status, newId) {
   const rows = readAll_('Attendance');
   const cur = rows.find(a => a.event_id === ev.id && a.member_id === member.id);
   if (cur) {
@@ -624,7 +704,7 @@ function upsertAttendance_(ev, member, status) {
   } else {
     const f = status === 'yes' ? feeInfo_(member, ev) : { fee: 0, note: '' };
     append_('Attendance', {
-      id: newId_('A'), event_id: ev.id, member_id: member.id, status: status,
+      id: newId || newId_('A'), event_id: ev.id, member_id: member.id, status: status,
       fee: f.fee, fee_note: f.note, paid: false, paid_at: '', updated_at: now_(),
     });
   }
@@ -636,7 +716,7 @@ function rsvp_(req) {
   const me = auth_(req);
   const ev = getEvent_(req.event_id);
   if (ev.status !== 'open') throw new Error('この開催日の受付は締め切られています');
-  upsertAttendance_(ev, me, req.status === 'yes' ? 'yes' : 'no');
+  upsertAttendance_(ev, me, req.status === 'yes' ? 'yes' : 'no', req.attendance_id);
   return buildData_(me);
 }
 
@@ -654,7 +734,7 @@ function setAttendance_(req) {
   const ev = getEvent_(req.event_id);
   const m = readAll_('Members').find(x => x.id === req.member_id);
   if (!m) throw new Error('メンバーが見つかりません');
-  upsertAttendance_(ev, m, req.status === 'yes' ? 'yes' : 'no');
+  upsertAttendance_(ev, m, req.status === 'yes' ? 'yes' : 'no', req.attendance_id);
   return buildData_(me);
 }
 
@@ -688,11 +768,11 @@ function saveEvent_(req) {
     status: ['open', 'closed', 'done'].includes(e.status) ? e.status : 'open',
     note: e.note || '',
   };
-  if (e.id) {
-    const cur = getEvent_(e.id);
+  const cur = e.id && readAll_('Events').find(x => x.id === e.id);
+  if (cur) {
     update_('Events', cur._row, data);
-  } else {
-    append_('Events', Object.assign({ id: newId_('E'), format: '', created_at: now_() }, data));
+  } else { // 新規（IDは画面側で決めたものを使う。なければここで発行）
+    append_('Events', Object.assign({ id: e.id || newId_('E'), format: '', stage: 1, created_at: now_() }, data));
   }
   return buildData_(me);
 }
@@ -712,8 +792,6 @@ function deleteEvent_(req) {
 //  チーム分け（旧アプリのアルゴリズムを移植＋入れ替えによる改善を追加）
 //   優先順位：①男女比・人数 ②熟練度 ③年齢 ④過去に同じチームになった回数
 // =====================================================================
-const TEAM_KEYS = 'ABCDEFGH'.split('');
-
 function makeTeams_(req) {
   const me = auth_(req, 'admin');
   const ev = getEvent_(req.event_id);
@@ -734,7 +812,12 @@ function makeTeams_(req) {
   players.forEach(p => { if (p.age === null) p.age = avgAge; });
 
   const history = pairCounts_(ev.id);
-  const teams = divideTeams(players, n, history);
+  // やり直しのときは、いまの組み合わせと同じペアを避ける（同じメンツにならないように）
+  const avoid = {};
+  const curTeams = readAll_('Teams').filter(t => t.event_id === ev.id);
+  curTeams.forEach(a => curTeams.forEach(b => { if (a.member_id < b.member_id && a.team_key === b.team_key) avoid[pairKey_(a.member_id, b.member_id)] = 1; }));
+  const prevKeys = Array.from(new Set(curTeams.map(t => t.team_key))).sort();
+  const teams = divideTeams(players, n, history, avoid);
 
   const bibs = getSettings_().bib_colors;
   const rows = [];
@@ -742,10 +825,22 @@ function makeTeams_(req) {
     event_id: ev.id, team_key: TEAM_KEYS[i], bib_color: bibs[i % bibs.length] || '', member_id: p.id,
   })));
   deleteWhere_('Teams', t => t.event_id === ev.id);
-  deleteWhere_('Matches', m => m.event_id === ev.id); // チームが変わったので対戦表も作り直し
-  deleteWhere_('Goals', g => g.event_id === ev.id);
   appendMany_('Teams', rows);
-  update_('Events', ev._row, { format: '', stage: 1, published_at: '' }); // 中身が変わったので下書きに戻す・試合設定も最初から
+  update_('Events', ev._row, { published_at: '' }); // 中身が変わったので下書きに戻す
+  // 試合の設定は残す：チーム数が同じなら対戦表（A対B…）はそのまま使える。
+  // チーム数が変わったときだけ、いまの部を同じ形式で作り直す
+  const newKeys = TEAM_KEYS.slice(0, n);
+  if (ev.format && prevKeys.join() !== newKeys.join()) {
+    const stage = Number(ev.stage) || 1;
+    const cur = readAll_('Matches').filter(m => m.event_id === ev.id && (Number(m.stage) || 1) === stage);
+    const rounds = Math.max(1, ...cur.map(m => Number(m.round) || 1));
+    const was = BATCH_;
+    BATCH_ = true; // 途中で画面データを作らない
+    try {
+      saveMatches_({ token: req.token, event_id: ev.id, stage: stage, format: ev.format,
+        rows: ev.format === 'league' ? buildLeague(newKeys, rounds) : buildTournament(shuffle_(newKeys.slice())) });
+    } finally { BATCH_ = was; }
+  }
   return buildData_(me);
 }
 
@@ -778,74 +873,112 @@ function pairCounts_(excludeEventId) {
   return counts;
 }
 
-/** チーム分け本体（GASに依存しない純粋な関数。テストしやすいよう分離） */
-function divideTeams(players, n, history) {
-  let best = null, bestPenalty = Infinity;
-  for (let i = 0; i < 300; i++) {
-    const cand = snakeDraft_(players, n);
-    const p = teamPenalty_(cand, history);
-    if (p < bestPenalty) { bestPenalty = p; best = cand; }
-  }
-  // 山登り法：2人を入れ替えてペナルティが下がるなら採用（スネーク方式だけでは届かない組み合わせを探す）
-  for (let k = 0; k < 3000; k++) {
-    const a = Math.floor(Math.random() * n), b = Math.floor(Math.random() * n);
-    if (a === b || !best[a].length || !best[b].length) continue;
-    const i = Math.floor(Math.random() * best[a].length), j = Math.floor(Math.random() * best[b].length);
-    const tmp = best[a][i]; best[a][i] = best[b][j]; best[b][j] = tmp;
-    const p = teamPenalty_(best, history);
-    if (p <= bestPenalty) bestPenalty = p;
-    else { best[b][j] = best[a][i]; best[a][i] = tmp; } // 元に戻す
-  }
-  return best;
-}
 
-function snakeDraft_(players, n) {
-  const teams = Array.from({ length: n }, () => []);
-  const byLevel = arr => { shuffle_(arr); return arr.sort((a, b) => b.level - a.level); };
-  const men = byLevel(players.filter(p => p.gender === '男'));
-  const women = byLevel(players.filter(p => p.gender === '女'));
-  const other = byLevel(players.filter(p => p.gender !== '男' && p.gender !== '女'));
-  const groups = (men.length >= women.length ? [men, women] : [women, men]).concat([other]);
-  let idx = 0, dir = 1;
-  groups.forEach(g => g.forEach(p => {
-    teams[idx].push(p);
-    idx += dir;
-    if (idx >= n) { idx = n - 1; dir = -1; } else if (idx < 0) { idx = 0; dir = 1; }
-  }));
-  return teams;
-}
 
-function teamPenalty_(teams, history) {
-  let penalty = 0;
-  const stats = teams.map(t => ({
-    men: t.filter(p => p.gender === '男').length,
-    women: t.filter(p => p.gender === '女').length,
-    size: t.length,
-    level: t.reduce((s, p) => s + p.level, 0),
-    age: t.reduce((s, p) => s + (p.age || 0), 0),
-  }));
-  for (let i = 0; i < stats.length; i++) for (let j = i + 1; j < stats.length; j++) {
-    penalty += Math.abs(stats[i].men - stats[j].men) * 100000;
-    penalty += Math.abs(stats[i].women - stats[j].women) * 100000;
-    penalty += Math.abs(stats[i].size - stats[j].size) * 100000;
-    penalty += Math.abs(stats[i].level - stats[j].level) * 1000;
-    penalty += Math.abs(stats[i].age - stats[j].age) * 5; // 年齢合計10歳差で50（熟練度1段階＝1000より軽く、重複回避より重い）
-  }
-  teams.forEach(t => {
-    for (let i = 0; i < t.length; i++) for (let j = i + 1; j < t.length; j++) {
-      const c = history[[t[i].id, t[j].id].sort().join('|')];
-      if (c) penalty += c * 10;
-    }
+
+
+/**
+ * 画面側で作ったチーム分けをそのまま保存する（チーム分けの計算は画面側で一瞬で終わらせる）
+ * req.teams = [{ key: 'A', bib: 'オレンジ', member_ids: [...] }, ...]
+ * 試合の設定はここでは触らない（チーム数が変わったときは、画面側が同じ形式で作り直した saveMatches を続けて送ってくる）
+ */
+function saveTeams_(req) {
+  const me = auth_(req, 'admin');
+  const ev = getEvent_(req.event_id);
+  const known = new Set(readAll_('Members').map(m => m.id));
+  const rows = [];
+  const seen = new Set();
+  (req.teams || []).forEach(t => {
+    const key = String(t.key || '').trim();
+    if (!key) return;
+    (t.member_ids || []).forEach(id => {
+      if (!known.has(id) || seen.has(id)) return; // 存在しない人・二重登録は無視
+      seen.add(id);
+      rows.push({ event_id: ev.id, team_key: key, bib_color: t.bib || '', member_id: id });
+    });
   });
-  return penalty;
+  deleteWhere_('Teams', t => t.event_id === ev.id);
+  appendMany_('Teams', rows);
+  update_('Events', ev._row, { published_at: '' }); // 中身が変わったので下書きに戻す
+  return buildData_(me);
 }
 
-function shuffle_(arr) {
-  for (let i = arr.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    const t = arr[i]; arr[i] = arr[j]; arr[j] = t;
+/** 画面側で作った対戦表（いまの部の分）で置き換える。req.rows に id・type・round・slot・home・away… が入っている */
+function saveMatches_(req) {
+  const me = auth_(req, 'admin');
+  const ev = getEvent_(req.event_id);
+  if (req.format !== 'league' && req.format !== 'tournament') throw new Error('リーグ戦かトーナメントかを選んでください');
+  const stage = Math.max(1, parseInt(req.stage, 10) || Number(ev.stage) || 1);
+  const old = new Set(readAll_('Matches').filter(m => m.event_id === ev.id && (Number(m.stage) || 1) === stage).map(m => m.id));
+  const rows = (req.rows || []).map(r => ({
+    id: r.id || newId_('G'), event_id: ev.id, type: r.type === 'tournament' ? 'tournament' : 'league',
+    round: Number(r.round) || 1, slot: Number(r.slot) || 0, home: r.home || '', away: r.away || '',
+    next_match_id: r.next_match_id || '', next_side: r.next_side || '', stage: stage, status: '', updated_at: now_(),
+  }));
+  deleteWhere_('Goals', g => old.has(g.match_id));
+  deleteWhere_('Matches', m => old.has(m.id));
+  appendMany_('Matches', rows);
+  update_('Events', ev._row, { format: req.format, stage: stage });
+  return buildData_(me);
+}
+
+/** 試合を1つ手で追加する（過去の記録の入力用など）。形式が決まっていない開催日はリーグ戦扱いにする */
+function addMatch_(req) {
+  const me = auth_(req, 'admin');
+  const ev = getEvent_(req.event_id);
+  if (!req.home || !req.away || req.home === req.away) throw new Error('対戦する2チームを選んでください');
+  const stage = Number(ev.stage) || 1;
+  const same = readAll_('Matches').filter(m => m.event_id === ev.id && (Number(m.stage) || 1) === stage);
+  const val = v => (v === '' || v === null || v === undefined) ? '' : Math.max(0, parseInt(v, 10) || 0);
+  append_('Matches', {
+    id: req.id || newId_('G'), event_id: ev.id, type: 'league', round: 1, slot: same.length,
+    home: req.home, away: req.away, home_score: val(req.home_score), away_score: val(req.away_score),
+    stage: stage, status: req.status === 'done' ? 'done' : '', updated_at: now_(),
+  });
+  if (!ev.format) update_('Events', ev._row, { format: 'league', stage: stage });
+  return buildData_(me);
+}
+
+/** 試合を1つ消す（得点者も一緒に消す。トーナメントの次の試合への進出も外す） */
+function deleteMatch_(req) {
+  const me = auth_(req, 'admin');
+  const m = readAll_('Matches').find(x => x.id === req.match_id);
+  if (!m) throw new Error('試合が見つかりません');
+  if (m.next_match_id) {
+    const next = readAll_('Matches').find(x => x.id === m.next_match_id);
+    if (next) { const p = {}; p[m.next_side] = ''; update_('Matches', next._row, p); }
   }
-  return arr;
+  deleteWhere_('Goals', g => g.match_id === m.id);
+  deleteWhere_('Matches', x => x.id === m.id);
+  return buildData_(me);
+}
+
+/**
+ * 過去の開催日に、同じ日付の「チーム分け実績（KUMIWAKE）」をチームとして取り込む。
+ * 何回目（session）かを選べる。チーム番号 1,2,3… を A,B,C… に置き換え、参加の記録もつける
+ */
+function importHistoryTeams_(req) {
+  const me = auth_(req, 'admin');
+  const ev = getEvent_(req.event_id);
+  const sameDay = readAll_('TeamHistory').filter(h => String(h.date).slice(0, 10) === ev.date);
+  if (!sameDay.length) throw new Error('この日付のチーム分け実績がありません');
+  // 同じ日に何回か分けている場合は、指定の回（なければ最初の回）を使う。同じ人が二重に入らないようにする
+  const session = req.session || sameDay.map(h => String(h.session)).sort()[0];
+  const seen = new Set();
+  const hist = sameDay.filter(h => String(h.session) === String(session) && !seen.has(h.member_id) && seen.add(h.member_id));
+  const teamNos = Array.from(new Set(hist.map(h => String(h.team)))).sort((a, b) => (Number(a) || 0) - (Number(b) || 0) || a.localeCompare(b));
+  const bibs = getSettings_().bib_colors;
+  const keyOf = {};
+  teamNos.forEach((t, i) => { keyOf[t] = TEAM_KEYS[i] || ('T' + t); });
+  deleteWhere_('Teams', t => t.event_id === ev.id);
+  appendMany_('Teams', hist.map(h => ({ event_id: ev.id, team_key: keyOf[String(h.team)], bib_color: bibs[teamNos.indexOf(String(h.team)) % bibs.length] || '', member_id: h.member_id })));
+  const att = readAll_('Attendance');
+  const members = readAll_('Members');
+  hist.forEach(h => {
+    const m = members.find(x => x.id === h.member_id);
+    if (m && !att.some(a => a.event_id === ev.id && a.member_id === m.id && a.status === 'yes')) upsertAttendance_(ev, m, 'yes');
+  });
+  return buildData_(me);
 }
 
 /** 管理者が確認したチーム・対戦表を、みんなのマイページに配信する（publish=false で取り下げ） */
@@ -871,10 +1004,14 @@ function publishTeams_(req) {
 const ONESIGNAL_APP_ID = '805be437-256b-43b9-9e40-0278ab12dd6f';
 const SITE_URL = 'https://reon-matsuda.github.io/futsal-club/';
 
-/** OneSignal に1通送る。成功すれば true（APIキー未設定・失敗なら false。配信そのものは止めない） */
+/**
+ * OneSignal に1通送る。戻り値 { ok, error }。
+ * OneSignal は「宛先に届けられる端末が1台もない」場合も 200 を返し、本文の errors に理由を入れてくるので、そこも見る
+ */
 function sendPush_(memberIds, heading, message) {
   const key = PropertiesService.getScriptProperties().getProperty('ONESIGNAL_API_KEY');
-  if (!key || !memberIds.length) return false;
+  if (!key) return { ok: false, error: '通知のAPIキーが設定されていません' };
+  if (!memberIds.length) return { ok: false, error: '宛先がいません' };
   const res = UrlFetchApp.fetch('https://api.onesignal.com/notifications?c=push', {
     method: 'post',
     contentType: 'application/json',
@@ -887,12 +1024,22 @@ function sendPush_(memberIds, heading, message) {
       headings: { en: heading, ja: heading },
       contents: { en: message, ja: message },
       url: SITE_URL,
+      chrome_web_icon: SITE_URL + 'img/icons/icon-256.png', // 通知に出すアイコン（ボールのキャラ）
     }),
     muteHttpExceptions: true,
   });
-  const ok = res.getResponseCode() < 300;
-  if (!ok) console.warn('OneSignal error ' + res.getResponseCode() + ': ' + res.getContentText());
-  return ok;
+  const code = res.getResponseCode();
+  let body = {};
+  try { body = JSON.parse(res.getContentText() || '{}'); } catch (e) { /* 本文がJSONでないときは空として扱う */ }
+  if (code >= 300) {
+    console.warn('OneSignal error ' + code + ': ' + res.getContentText());
+    return { ok: false, error: code === 401 || code === 403 ? 'APIキーが正しくありません（' + code + '）' : 'OneSignalの送信エラー（' + code + '）' };
+  }
+  if (!body.id || body.errors) {
+    console.warn('OneSignal not delivered: ' + res.getContentText());
+    return { ok: false, error: '通知を受け取れる端末が登録されていません（マイページの「通知を受け取る」をもう一度押してください）' };
+  }
+  return { ok: true };
 }
 
 /** チーム配信のお知らせ：チームごとに「あなたは Bチーム・ビブス黄色」と送る */
@@ -910,7 +1057,7 @@ function notifyTeamsPublished_(ev) {
     const ok = (() => {
       try {
         return sendPush_(t.ids, 'チームが発表されました！',
-          md + ' あなたは ' + key + 'チーム' + (t.bib ? '・ビブスは「' + t.bib + '」' : '') + 'です⚽ マイページで確認してください');
+          md + ' あなたは ' + key + 'チーム' + (t.bib ? '・ビブスは「' + t.bib + '」' : '') + 'です⚽ マイページで確認してください').ok;
       } catch (e) { console.warn(e); return false; }
     })();
     if (ok) sent += t.ids.length; else failed++;
@@ -922,8 +1069,8 @@ function notifyTeamsPublished_(ev) {
 function testPush_(req) {
   const me = auth_(req, 'admin');
   if (!PropertiesService.getScriptProperties().getProperty('ONESIGNAL_API_KEY')) throw new Error('通知のAPIキーがまだ設定されていません（スクリプト プロパティ ONESIGNAL_API_KEY）');
-  const ok = sendPush_([me.id], 'テスト通知', 'フットサル部アプリからのテスト通知です🔔');
-  if (!ok) throw new Error('送信に失敗しました。Apps Script の実行ログを確認してください');
+  const r = sendPush_([me.id], 'テスト通知', 'フットサル部アプリからのテスト通知です🔔');
+  if (!r.ok) throw new Error('テスト通知を送れませんでした：' + r.error);
   return Object.assign(buildData_(me), { notice: 'テスト通知を送りました。数秒で届きます' });
 }
 
@@ -1010,76 +1157,8 @@ function setMatchStatus_(req) {
   return buildData_(me);
 }
 
-/** 総当たり（サークル方式で、同じチームが連戦しにくい順番に並べる） */
-function buildLeague(keys, rounds) {
-  const list = keys.slice();
-  if (list.length % 2) list.push(null); // 奇数なら「休み」を入れる
-  const n = list.length;
-  const pairs = [];
-  let arr = list.slice();
-  for (let r = 0; r < n - 1; r++) {
-    for (let i = 0; i < n / 2; i++) {
-      const h = arr[i], a = arr[n - 1 - i];
-      if (h && a) pairs.push(r % 2 ? [a, h] : [h, a]);
-    }
-    arr = [arr[0]].concat([arr[n - 1]], arr.slice(1, n - 1)); // 先頭固定で回転
-  }
-  const rows = [];
-  for (let c = 0; c < rounds; c++) {
-    pairs.forEach((p, i) => rows.push({
-      id: newId_('G'), type: 'league', round: c + 1, slot: i,
-      home: c % 2 ? p[1] : p[0], away: c % 2 ? p[0] : p[1],
-    }));
-  }
-  return rows;
-}
 
-/** シングルエリミネーション。シード枠（不戦勝）は1回戦を作らず2回戦に直接入れる */
-function buildTournament(keys) {
-  const n = keys.length;
-  let size = 1;
-  while (size < n) size *= 2;
-  const byes = size - n;
-  const roundsCount = Math.log(size) / Math.log(2);
-  const ids = []; // ids[r][slot]
-  for (let r = 1; r <= roundsCount; r++) {
-    ids[r] = [];
-    for (let s = 0; s < size / Math.pow(2, r); s++) ids[r][s] = newId_('T');
-  }
-  const matches = {};
-  for (let r = 1; r <= roundsCount; r++) {
-    ids[r].forEach((id, s) => {
-      matches[id] = {
-        id: id, type: 'tournament', round: r, slot: s, home: '', away: '',
-        next_match_id: r < roundsCount ? ids[r + 1][Math.floor(s / 2)] : '',
-        next_side: r < roundsCount ? (s % 2 === 0 ? 'home' : 'away') : '',
-      };
-    });
-  }
-  let t = 0;
-  const skip = {};
-  ids[1].forEach((id, s) => {
-    const m = matches[id];
-    if (s < byes) { // 不戦勝：次の試合に直接入れる
-      matches[m.next_match_id][m.next_side] = keys[t++];
-      skip[id] = true;
-    } else {
-      m.home = keys[t++];
-      m.away = keys[t++];
-    }
-  });
-  return Object.keys(matches).filter(id => !skip[id]).map(id => matches[id]);
-}
 
-function winnerOf(m) {
-  if (!m.home || !m.away) return '';
-  const hs = num_(m.home_score), as = num_(m.away_score);
-  if (hs === null || as === null) return '';
-  if (hs !== as) return hs > as ? m.home : m.away;
-  const hp = num_(m.home_pk), ap = num_(m.away_pk);
-  if (hp === null || ap === null || hp === ap) return '';
-  return hp > ap ? m.home : m.away;
-}
 
 function saveScore_(req) {
   const me = auth_(req, 'admin');
@@ -1118,7 +1197,7 @@ function addGoal_(req) {
       deleteWhere_('Goals', g => g.id === lastId);
     }
   } else {
-    append_('Goals', { id: newId_('S'), event_id: m.event_id, match_id: m.id, member_id: req.member_id, team_key: t.team_key, created_at: now_() });
+    append_('Goals', { id: req.goal_id || newId_('S'), event_id: m.event_id, match_id: m.id, member_id: req.member_id, team_key: t.team_key, created_at: now_() });
   }
   return buildData_(me);
 }
@@ -1145,7 +1224,7 @@ function saveLedger_(req) {
   const amount = parseInt(l.amount, 10);
   if (!(amount > 0)) throw new Error('金額を入力してください');
   append_('Ledger', {
-    id: newId_('L'), date: l.date, kind: l.kind === 'in' ? 'in' : 'out',
+    id: l.id || newId_('L'), date: l.date, kind: l.kind === 'in' ? 'in' : 'out',
     category: l.category || 'その他', amount: amount, note: l.note || '', created_at: now_(),
   });
   return buildData_(me);
@@ -1167,7 +1246,7 @@ function addMemberByAdmin_(req) {
   if (!name) throw new Error('名前を入力してください');
   if (readAll_('Members').some(m => m.name === name)) throw new Error('同じ名前のメンバーがいます');
   append_('Members', {
-    id: newId_('M'), name: name, pass_hash: '', salt: '', gender: req.gender === '女' ? '女' : '男',
+    id: req.id || newId_('M'), name: name, pass_hash: '', salt: '', gender: req.gender === '女' ? '女' : '男',
     level: clampLevel_(req.level), birth_year: num_(req.birth_year) || '',
     title: '', role: 'member', active: true, created_at: now_(),
   });
@@ -1408,3 +1487,172 @@ function importKumiwake2026() {
   appendMany_('TeamHistory', rows);
   Logger.log('KUMIWAKE取り込み完了：' + KUMIWAKE_2026.length + '回 / ' + rows.length + '行 / 新規メンバー ' + newMembers.length + '人（' + newMembers.map(m => m.name).join('、') + '）');
 }
+
+// ===== SHARED LOGIC START =====
+// ここから「SHARED LOGIC END」までは、画面側（logic.js）でもそのまま使う共通の計算。
+// tools/build_logic.py で logic.js に書き出す。GAS の機能（シート・Utilities など）は使わないこと。
+
+const TEAM_KEYS = 'ABCDEFGH'.split('');
+
+function num_(v) { return (v === '' || v === null || v === undefined) ? null : Number(v); }
+
+function newId_(prefix) {
+  return prefix + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+}
+
+/**
+ * チーム分け本体。
+ *   players: [{ id, gender, level, age }]、n: チーム数
+ *   history: 過去に同じチームになった回数 { 'idA|idB': 回数 }
+ *   avoid:   やり直す前の組み合わせ { 'idA|idB': 1 }（同じペアを避けて、やり直したらちゃんとメンツが変わるようにする）
+ * 優先順位：①男女比・人数 ②熟練度 ③やり直し前と違う組み合わせ ④年齢 ⑤過去に同じチームになった回数
+ * 数回ちがう出発点から改善して、一番よいものを選ぶ（毎回同じ結果にならないよう乱数を使う）
+ */
+function divideTeams(players, n, history, avoid) {
+  avoid = avoid || {};
+  let best = null, bestPenalty = Infinity;
+  for (let restart = 0; restart < 6; restart++) {
+    let cur = null, curP = Infinity;
+    for (let i = 0; i < 40; i++) {
+      const cand = snakeDraft_(players, n);
+      const p = teamPenalty_(cand, history, avoid);
+      if (p < curP) { curP = p; cur = cand; }
+    }
+    // 山登り法：2人を入れ替えてペナルティが下がるなら採用
+    for (let k = 0; k < 1500; k++) {
+      const a = Math.floor(Math.random() * n), b = Math.floor(Math.random() * n);
+      if (a === b || !cur[a].length || !cur[b].length) continue;
+      const i = Math.floor(Math.random() * cur[a].length), j = Math.floor(Math.random() * cur[b].length);
+      const tmp = cur[a][i]; cur[a][i] = cur[b][j]; cur[b][j] = tmp;
+      const p = teamPenalty_(cur, history, avoid);
+      if (p <= curP) curP = p;
+      else { cur[b][j] = cur[a][i]; cur[a][i] = tmp; } // 元に戻す
+    }
+    if (curP < bestPenalty) { bestPenalty = curP; best = cur; }
+  }
+  return best;
+}
+
+function snakeDraft_(players, n) {
+  const teams = Array.from({ length: n }, () => []);
+  const byLevel = arr => { shuffle_(arr); return arr.sort((a, b) => b.level - a.level); };
+  const men = byLevel(players.filter(p => p.gender === '男'));
+  const women = byLevel(players.filter(p => p.gender === '女'));
+  const other = byLevel(players.filter(p => p.gender !== '男' && p.gender !== '女'));
+  const groups = (men.length >= women.length ? [men, women] : [women, men]).concat([other]);
+  let idx = Math.floor(Math.random() * n), dir = Math.random() < 0.5 ? 1 : -1; // 出発するチームと向きもランダムに
+  groups.forEach(g => g.forEach(p => {
+    teams[idx].push(p);
+    idx += dir;
+    if (idx >= n) { idx = n - 1; dir = -1; } else if (idx < 0) { idx = 0; dir = 1; }
+  }));
+  return teams;
+}
+
+const pairKey_ = (a, b) => a < b ? a + '|' + b : b + '|' + a;
+
+function teamPenalty_(teams, history, avoid) {
+  let penalty = 0;
+  const stats = teams.map(t => ({
+    men: t.filter(p => p.gender === '男').length,
+    women: t.filter(p => p.gender === '女').length,
+    size: t.length,
+    level: t.reduce((s, p) => s + p.level, 0),
+    age: t.reduce((s, p) => s + (p.age || 0), 0),
+  }));
+  for (let i = 0; i < stats.length; i++) for (let j = i + 1; j < stats.length; j++) {
+    penalty += Math.abs(stats[i].men - stats[j].men) * 100000;
+    penalty += Math.abs(stats[i].women - stats[j].women) * 100000;
+    penalty += Math.abs(stats[i].size - stats[j].size) * 100000;
+    penalty += Math.abs(stats[i].level - stats[j].level) * 1000;
+    penalty += Math.abs(stats[i].age - stats[j].age) * 5; // 年齢合計10歳差で50
+  }
+  teams.forEach(t => {
+    for (let i = 0; i < t.length; i++) for (let j = i + 1; j < t.length; j++) {
+      const k = pairKey_(t[i].id, t[j].id);
+      if (history[k]) penalty += history[k] * 10;
+      if (avoid && avoid[k]) penalty += 60; // やり直し前と同じペアは避ける（熟練度のバランスよりは軽い）
+    }
+  });
+  return penalty;
+}
+
+function shuffle_(arr) {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const t = arr[i]; arr[i] = arr[j]; arr[j] = t;
+  }
+  return arr;
+}
+
+/** 総当たり（サークル方式で、同じチームが連戦しにくい順番に並べる） */
+function buildLeague(keys, rounds) {
+  const list = keys.slice();
+  if (list.length % 2) list.push(null); // 奇数なら「休み」を入れる
+  const n = list.length;
+  const pairs = [];
+  let arr = list.slice();
+  for (let r = 0; r < n - 1; r++) {
+    for (let i = 0; i < n / 2; i++) {
+      const h = arr[i], a = arr[n - 1 - i];
+      if (h && a) pairs.push(r % 2 ? [a, h] : [h, a]);
+    }
+    arr = [arr[0]].concat([arr[n - 1]], arr.slice(1, n - 1)); // 先頭固定で回転
+  }
+  const rows = [];
+  for (let c = 0; c < rounds; c++) {
+    pairs.forEach((p, i) => rows.push({
+      id: newId_('G'), type: 'league', round: c + 1, slot: i,
+      home: c % 2 ? p[1] : p[0], away: c % 2 ? p[0] : p[1],
+    }));
+  }
+  return rows;
+}
+
+/** シングルエリミネーション。シード枠（不戦勝）は1回戦を作らず2回戦に直接入れる */
+function buildTournament(keys) {
+  const n = keys.length;
+  let size = 1;
+  while (size < n) size *= 2;
+  const byes = size - n;
+  const roundsCount = Math.log(size) / Math.log(2);
+  const ids = []; // ids[r][slot]
+  for (let r = 1; r <= roundsCount; r++) {
+    ids[r] = [];
+    for (let s = 0; s < size / Math.pow(2, r); s++) ids[r][s] = newId_('T');
+  }
+  const matches = {};
+  for (let r = 1; r <= roundsCount; r++) {
+    ids[r].forEach((id, s) => {
+      matches[id] = {
+        id: id, type: 'tournament', round: r, slot: s, home: '', away: '',
+        next_match_id: r < roundsCount ? ids[r + 1][Math.floor(s / 2)] : '',
+        next_side: r < roundsCount ? (s % 2 === 0 ? 'home' : 'away') : '',
+      };
+    });
+  }
+  let t = 0;
+  const skip = {};
+  ids[1].forEach((id, s) => {
+    const m = matches[id];
+    if (s < byes) { // 不戦勝：次の試合に直接入れる
+      matches[m.next_match_id][m.next_side] = keys[t++];
+      skip[id] = true;
+    } else {
+      m.home = keys[t++];
+      m.away = keys[t++];
+    }
+  });
+  return Object.keys(matches).filter(id => !skip[id]).map(id => matches[id]);
+}
+
+function winnerOf(m) {
+  if (!m.home || !m.away) return '';
+  const hs = num_(m.home_score), as = num_(m.away_score);
+  if (hs === null || as === null) return '';
+  if (hs !== as) return hs > as ? m.home : m.away;
+  const hp = num_(m.home_pk), ap = num_(m.away_pk);
+  if (hp === null || ap === null || hp === ap) return '';
+  return hp > ap ? m.home : m.away;
+}
+// ===== SHARED LOGIC END =====

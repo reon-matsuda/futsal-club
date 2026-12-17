@@ -112,6 +112,124 @@
     }
   }
 
+
+  // ===================================================================
+  //  一時保存＋まとめて同期（操作のたびにくるくるを出さない）
+  //   1) 操作したら、すぐ手元のデータ（S.data）に反映して描き直す（LOCAL の関数）
+  //   2) 操作は「送信待ち（outbox）」に貯める。端末に保存するので、閉じても消えない
+  //   3) 最後の操作から2.5秒（最初の操作から最大8秒）たったら、まとめて1回で送る（batch）
+  //   4) 返ってきた最新データに置き換え、まだ送っていない操作があれば上からもう一度反映する
+  //   5) 失敗したら少し待って再送。同じ操作を二重に実行しないよう、各操作に受付番号（opid）を付ける
+  // ===================================================================
+  const OUTBOX_KEY = 'futsal_outbox';
+  const Sync = {
+    ops: [],          // 送信待ち
+    busy: false,      // 送信中
+    failCount: 0,     // 続けて失敗した回数（再送までの待ち時間に使う）
+    timer: null, firstAt: 0,
+    savedAt: 0,       // 最後に保存できた時刻（「保存しました」の表示用）
+    load() {
+      try {
+        const o = JSON.parse(localStorage.getItem(OUTBOX_KEY) || 'null');
+        Sync.ops = o && S.data && o.member === S.data.me.id ? o.ops : [];
+      } catch (e) { Sync.ops = []; }
+    },
+    save() {
+      try {
+        if (Sync.ops.length && S.data) localStorage.setItem(OUTBOX_KEY, JSON.stringify({ member: S.data.me.id, ops: Sync.ops }));
+        else localStorage.removeItem(OUTBOX_KEY);
+      } catch (e) { /* 保存できない端末でも、送信待ちはメモリ上に残る */ }
+    },
+    /** 操作を受け付ける：手元に反映 → 送信待ちに追加 → 少し後に送る */
+    queue(action, payload, msg) {
+      const op = Object.assign({ opid: Logic.newId_('o'), action: action }, payload);
+      try { if (LOCAL[action]) LOCAL[action](S.data, op); } catch (e) { console.warn('local apply', action, e); }
+      Sync.ops.push(op);
+      Sync.save();
+      if (!Sync.firstAt) Sync.firstAt = Date.now();
+      Sync.schedule(2500);
+      requestRender();
+      if (msg) toast(msg);
+      Sync.badge();
+    },
+    schedule(ms) {
+      clearTimeout(Sync.timer);
+      const maxWait = Sync.firstAt ? Math.max(0, 8000 - (Date.now() - Sync.firstAt)) : ms;
+      Sync.timer = setTimeout(() => Sync.flush(), Math.min(ms, maxWait));
+    },
+    /** 送信待ちをまとめて送る。送り終わるまで待てる（await Sync.flush()） */
+    async flush() {
+      clearTimeout(Sync.timer);
+      if (Sync.busy) { await Sync._wait; return; }
+      if (!Sync.ops.length || !S.token) return;
+      Sync.busy = true;
+      Sync.badge();
+      const sending = Sync.ops.slice();
+      let resolve;
+      Sync._wait = new Promise(r => { resolve = r; });
+      try {
+        const r = await api('batch', { ops: sending }, true);
+        const done = new Set(r.done || []);
+        Sync.ops = Sync.ops.filter(o => !done.has(o.opid));
+        Sync.failCount = 0;
+        Sync.firstAt = Sync.ops.length ? Date.now() : 0;
+        Sync.savedAt = Date.now();
+        // 最新データに置き換え、まだ送っていない操作を上からもう一度反映
+        S.data = r.data;
+        Sync.ops.forEach(o => { try { if (LOCAL[o.action]) LOCAL[o.action](S.data, o); } catch (e) { /* 次の同期で正しくなる */ } });
+        Sync.save();
+        requestRender();
+        if (r.errors && r.errors.length) alert('保存できなかった操作があります：\n' + r.errors.map(e => '・' + e.error).join('\n') + '\n（画面は保存された内容に戻しました）');
+        if (Sync.ops.length) Sync.schedule(1000);
+      } catch (e) {
+        Sync.failCount++;
+        // 通信できないときは、少しずつ間をあけて再送（5秒→15秒→30秒…）
+        Sync.timer = setTimeout(() => Sync.flush(), Math.min(60000, [5000, 15000, 30000][Sync.failCount - 1] || 60000));
+      } finally {
+        Sync.busy = false;
+        resolve();
+        Sync.badge();
+      }
+    },
+    /** アプリを閉じる・別アプリに切り替えるときは、待たずにすぐ送る（返事は受け取れないが、次回起動時の再送は二重にならない） */
+    beacon() {
+      if (!Sync.ops.length || !S.token || !navigator.sendBeacon) return;
+      try { navigator.sendBeacon(GAS_URL, JSON.stringify({ action: 'batch', token: S.token, ops: Sync.ops })); } catch (e) { /* 次回起動時に送る */ }
+    },
+    /** ヘッダー右上の保存状況 */
+    badge() {
+      const el = document.getElementById('sync-pill');
+      if (!el) return;
+      let html = '', cls = '';
+      if (Sync.busy) { html = '<i class="fa-solid fa-arrows-rotate fa-spin"></i> 保存中…'; cls = 'busy'; }
+      else if (Sync.ops.length && Sync.failCount) { html = '<i class="fa-solid fa-triangle-exclamation"></i> 未送信 ' + Sync.ops.length + '件'; cls = 'warn'; }
+      else if (Sync.ops.length) { html = '<i class="fa-solid fa-circle"></i> 未保存 ' + Sync.ops.length + '件'; cls = 'pending'; }
+      else if (Date.now() - Sync.savedAt < 2500) { html = '<i class="fa-solid fa-check"></i> 保存しました'; cls = 'ok'; setTimeout(() => Sync.badge(), 2600); }
+      el.className = 'sync-pill ' + cls + (html ? '' : ' hidden');
+      el.innerHTML = html;
+    },
+  };
+
+  /** 入力中は描き直さない（入力欄から離れたら描き直す）。打っている途中にカーソルが飛ぶのを防ぐ */
+  let renderPending = false;
+  function requestRender() {
+    const a = document.activeElement;
+    if (a && $('#app').contains(a) && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)) { renderPending = true; return; }
+    const y = window.scrollY;
+    render();
+    window.scrollTo(0, y);
+  }
+  document.addEventListener('focusout', () => setTimeout(() => {
+    const a = document.activeElement;
+    if (renderPending && !(a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName))) { renderPending = false; requestRender(); }
+  }, 0));
+
+  /** すぐ結果が必要な操作（配信・パスワード・権限など）：先に送信待ちを送り切ってから実行する */
+  async function actNow(action, payload, okMsg) {
+    await Sync.flush();
+    return act(action, payload, okMsg);
+  }
+
   /** ログイン前でも必要な情報（新規登録の役職の選択肢など） */
   async function loadPublic() {
     try { S.pub = await api('publicInfo'); } catch (e) { S.pub = { titles: [] }; }
@@ -178,39 +296,36 @@
     },
     /**
      * 「通知を受け取る」：
-     *  1) ブラウザの許可画面を直接出す（ボタンを押した操作の中で呼ぶ必要がある）
-     *  2) 許可されたら OneSignal に登録 → 登録番号（subscription id）が付くまで待って確認
-     *  途中で止まったら、理由と対処法を必ず表示する（何も起きないように見えるのを防ぐ）
+     *  OneSignal の requestPermission を使う。これが「許可の確認」と「この端末の宛先（プッシュトークン）の登録」を
+     *  まとめて行う正式な方法。ブラウザの許可だけ先に取ると宛先が登録されず、通知が届かない（以前の不具合の原因）。
+     *  そのあと optIn で「受け取る」状態にし、登録番号が付くまで待って結果を必ず表示する。
      */
     async enable() {
       if (!Push.os) { alert('通知の準備がまだできていません。数秒待ってからもう一度押してください。'); return; }
       toast('通知の許可を確認しています…');
-      let perm = Notification.permission;
+      const sub = Push.os.User.PushSubscription;
       try {
-        if (perm === 'default') perm = await Notification.requestPermission();
-      } catch (e) { Push.lastError = '許可の確認：' + e.message; }
-      if (perm === 'denied') {
+        if (Notification.permission === 'granted') await sub.optIn(); // 以前「受け取らない」になった端末を戻す
+        await Push.os.Notifications.requestPermission();               // 許可の確認＋宛先の登録
+        if (Notification.permission === 'granted') await sub.optIn();
+      } catch (e) { Push.lastError = '登録：' + e.message; }
+      if (Notification.permission === 'denied') {
         alert('通知がブロックされています。\nChromeのアドレスバー左のマーク →「権限」（または「サイトの設定」）→「通知」を「許可」にしてから、もう一度押してください。');
         render(); return;
       }
-      if (perm !== 'granted') {
+      if (Notification.permission !== 'granted') {
         alert('許可の画面が表示されませんでした。\nChromeのアドレスバーに小さなベルのマークが出ていたら、それをタップして「許可」を選んでください。\n出ていない場合は、アドレスバー左のマーク →「権限」→「通知」を「許可」にしてから、もう一度押してください。');
         render(); return;
       }
-      try {
-        await Push.os.User.PushSubscription.optIn();
-        Push.link();
-        // 登録番号が付くまで最大10秒待つ
-        for (let i = 0; i < 20 && !Push.os.User.PushSubscription.id; i++) await new Promise(r => setTimeout(r, 500));
-        if (Push.os.User.PushSubscription.id && Push.os.User.PushSubscription.optedIn) {
-          toast('通知をオンにしました🔔');
-        } else {
-          Push.lastError = '登録番号が付きませんでした';
-          alert('通知の許可はできましたが、登録が終わりませんでした。\n通信状況を確認して、ページを再読み込みしてからもう一度押してください。\n（設定画面の「診断情報」を管理者に伝えてください）');
-        }
-      } catch (e) {
-        Push.lastError = '登録：' + e.message;
-        alert('通知の登録に失敗しました：' + e.message);
+      Push.link();
+      // 登録番号と宛先（トークン）が付くまで最大10秒待つ
+      for (let i = 0; i < 20 && !(sub.id && sub.token && sub.optedIn); i++) await new Promise(r => setTimeout(r, 500));
+      if (sub.id && sub.token && sub.optedIn) {
+        Push.lastError = '';
+        toast('通知をオンにしました🔔');
+      } else {
+        Push.lastError = '登録が完了しませんでした（番号' + (sub.id ? 'あり' : 'なし') + '・宛先' + (sub.token ? 'あり' : 'なし') + '）';
+        alert('通知の許可はできましたが、登録が終わりませんでした。\nページを再読み込みしてから、もう一度「通知を受け取る」を押してください。');
       }
       render();
     },
@@ -222,6 +337,7 @@
         '準備：' + (o ? 'OK' : Push.failed ? '失敗' : '準備中'),
         '受け取る設定：' + (o ? (o.User.PushSubscription.optedIn ? 'オン' : 'オフ') : '-'),
         '登録番号：' + (o && o.User.PushSubscription.id ? 'あり' : 'なし'),
+        '宛先：' + (o && o.User.PushSubscription.token ? 'あり' : 'なし'),
         'ホーム画面から起動：' + (Push.isStandalone() ? 'はい' : 'いいえ'),
       ].concat(Push.lastError ? ['エラー：' + Push.lastError] : []).join(' ／ ');
     },
@@ -243,7 +359,7 @@
     let body = '';
     if (st === 'on') {
       body = '<p>この端末で通知を受け取ります。参加した日にチームが発表されると届きます。</p>' +
-        '<button class="btn sub sm" onclick="App.pushOff()">通知をオフにする</button>';
+        '<div class="row"><button class="btn sub sm" onclick="App.pushOn()">登録し直す</button><button class="btn sub sm" onclick="App.pushOff()">通知をオフにする</button></div>';
     } else if (st === 'off') {
       body = '<p>参加した日にチームが発表されたら、この端末に「チームが発表されました！」とお知らせします。</p>' +
         '<button class="btn" onclick="App.pushOn()"><i class="fa-regular fa-bell"></i> 通知を受け取る</button>';
@@ -408,7 +524,6 @@
     return '<div class="hero-illust">' + crew.map((c, i) =>
       '<span class="hero-p">' + Avatar.svg(Avatar.parse(Object.assign({ brows: 'normal', mouth: ['teeth', 'grin', 'smile', 'cat'][i], eyes: ['smile', 'dot', 'round', 'dot'][i] }, c[0]), 'hero' + i), { shirt: c[1], size: 84, pose: poses[i] }) + '</span>').join('') + '</div>';
   }
-  const ballSvg = size => '<svg width="' + size + '" height="' + size + '" viewBox="0 0 40 40" aria-hidden="true"><circle cx="20" cy="20" r="18" fill="#fff" stroke="#2E2A26" stroke-width="2"/><path d="M20 12 L27 17 L24.5 25 L15.5 25 L13 17 Z" fill="#2E2A26"/><path d="M20 12 L20 3 M27 17 L35 14 M24.5 25 L29 33 M15.5 25 L11 33 M13 17 L5 14" stroke="#2E2A26" stroke-width="2"/></svg>';
 
   // ===================================================================
   //  部品
@@ -1026,7 +1141,8 @@
       '<div class="row"><div><label class="lbl">日付</label><input id="ne-date" type="date"></div><div><label class="lbl">開始</label><input id="ne-time" type="time" value="19:00"></div></div>' +
       '<label class="lbl">場所</label><input id="ne-place" placeholder="例：リージョンプラザ上越">' +
       '<label class="lbl">参加費（空欄＝既定 ' + yen(D().settings.default_fee) + '）</label><input id="ne-fee" type="number" inputmode="numeric">' +
-      '<div class="spacer"></div><button class="btn" onclick="App.createEvent()">作成して出欠受付を始める</button></div>';
+      '<div class="spacer"></div><button class="btn" onclick="App.createEvent()">作成して出欠受付を始める</button>' +
+      '<p class="muted">過去の日付を選ぶと「終了」の開催日として作られ、あとから参加者・チーム・試合の記録を入力できます。</p></div>';
     if (!evs.length) return html;
 
     const ev = eventOf(S.adminEventId);
@@ -1063,7 +1179,8 @@
       '<div class="row"><div>チーム数</div><input id="team-count" type="number" min="2" max="8" value="' + (ts.length || 3) + '" style="flex:0 0 70px" oninput="App.checkTeamCount(' + yes.length + ')">' +
       '<button class="btn" id="team-btn" onclick="App.makeTeams(\'' + ev.id + '\')"' + (teamCountError(yes.length, ts.length || 3) ? ' disabled' : '') + '>チーム分け実行</button></div>' +
       '<div id="tc-err" class="err-text">' + teamCountError(yes.length, ts.length || 3) + '</div>' +
-      '<p class="muted">男女比・人数 → 熟練度 → 年齢 → 過去に同じチームになった回数 の順にバランスを取ります。やり直すと試合の設定も最初からになります。</p>';
+      '<p class="muted">男女比・人数 → 熟練度 → 年齢 → 過去に同じチームになった回数 の順にバランスを取ります。やり直すと前と違う組み合わせになり、試合の設定はそのまま残ります（チーム数を変えたときは対戦表だけ作り直します）。</p>' +
+      historyImportBox(ev) + manualTeamsBox(ev, yes);
     if (ts.length) {
       html += teamsGrid(ev.id) + '<details><summary class="muted clickable">メンバーを手動で移動する</summary>' +
         ts.map(t => t.members.map(id => '<div class="list-item">' + nameTag(id) + '<select style="width:110px" onchange="App.moveMember(\'' + ev.id + '\',\'' + id + '\',this.value)">' +
@@ -1078,6 +1195,31 @@
     if (ts.length >= 2) html += adminMatchesCard(ev);
     if (ts.length) html += publishCard(ev);
     return html;
+  }
+
+  /**
+   * チームを手で決める（過去の記録の入力や、細かい調整に）。
+   * 参加者ごとに A〜H を選ぶと、その場でチームが変わる（チームがまだ無くても使える）
+   */
+  function manualTeamsBox(ev, yes) {
+    if (!yes.length) return '';
+    const n = Math.max(2, teamsOf(ev.id).length);
+    const keys = Logic.TEAM_KEYS.slice(0, Math.min(8, n + 1)); // 今あるチーム＋1つ（新しいチームを作れるように）
+    return '<details' + (teamsOf(ev.id).length ? '' : ' open') + '><summary class="muted clickable">チームを手で決める（過去の記録の入力など）</summary>' +
+      '<div class="manual-teams">' + yes.map(a => {
+        const t = teamOfMember(ev.id, a.member_id);
+        return '<div class="list-item">' + nameTag(a.member_id) + '<select style="width:110px" onchange="App.assignTeam(\'' + ev.id + '\',\'' + a.member_id + '\',this.value)">' +
+          '<option value="">未所属</option>' + keys.map(k => '<option value="' + k + '"' + (t && t.key === k ? ' selected' : '') + '>' + k + 'チーム</option>').join('') + '</select></div>';
+      }).join('') + '</div></details>';
+  }
+
+  /** 同じ日付の「チーム分け実績（アプリ導入前の記録）」があれば、ワンタップで取り込む */
+  function historyImportBox(ev) {
+    const rows = D().history.filter(h => String(h.date).slice(0, 10) === ev.date);
+    if (!rows.length) return '';
+    const sessions = Array.from(new Set(rows.map(h => String(h.session)))).sort();
+    return '<div class="tip-box"><i class="fa-solid fa-clock-rotate-left"></i> この日の<b>チーム分け実績</b>があります（' + sessions.length + '回分）。' +
+      sessions.map((s, i) => '<button class="btn sub sm" onclick="App.importHistory(\'' + ev.id + '\',\'' + s + '\')">' + (sessions.length > 1 ? (i + 1) + '回目を' : '') + 'チームとして取り込む</button>').join('') + '</div>';
   }
 
   /** チーム数のチェック（参加者よりチームが多いとチーム分けできない） */
@@ -1095,6 +1237,10 @@
     const ts = teamsOf(ev.id), ms = matchesOf(ev.id);
     const people = ts.reduce((n, t) => n + t.members.length, 0);
     const unassigned = attendeesOf(ev.id).filter(a => !teamOfMember(ev.id, a.member_id)).length;
+    if (ev.date < todayStr() && !isPublished(ev)) {
+      return '<div class="card publish-card done"><div class="pub-icon"><i class="fa-solid fa-clock-rotate-left"></i></div>' +
+        '<div class="pub-title">過去の開催日</div><div class="muted">入力したチーム・試合・得点は、配信しなくてもそのまま、みんなの記録（参加履歴・ゴール数・相性など）に反映されます。</div></div>';
+    }
     if (isPublished(ev)) {
       return '<div class="card publish-card done"><div class="pub-icon"><i class="fa-solid fa-circle-check"></i></div>' +
         '<div class="pub-title">配信済み</div><div class="muted">' + esc(ev.published_at.replace('T', ' ').slice(5, 16).replace('-', '/')) + ' に配信。みんなのマイページにチーム・ビブス・試合が表示されています。</div>' +
@@ -1134,6 +1280,7 @@
     const cur = ev.stage;
     const now = stages.find(st => st.stage === cur);
     const multi = stages.length > 1 || cur > 1;
+    const past = ev.date < todayStr();
     let h = '<div class="card"><h3><i class="fa-solid fa-futbol"></i>試合の設定・結果入力</h3>';
     stages.filter(st => st.stage !== cur || !ev.format).forEach(st => {
       h += '<details class="stage-past"><summary>' + stageTitle(st, true) + '<span class="badge gray">終了・' + st.matches.length + '試合</span></summary>' +
@@ -1149,13 +1296,24 @@
         '<button class="btn" onclick="App.makeMatches(\'' + ev.id + '\',\'tournament\')">トーナメントで始める</button></div></div>';
     } else {
       const label = FORMAT_LABEL[ev.format];
-      h += '<div class="stage-label">' + (multi ? '第' + cur + '部　' : '') + label + '<span class="badge ok">進行中</span></div>' +
+      h += '<div class="stage-label">' + (multi ? '第' + cur + '部　' : '') + label + (past ? '<span class="badge gray">記録</span>' : '<span class="badge ok">進行中</span>') + '</div>' +
         '<p class="muted">「試合開始」を押すと、みんなのマイページに「試合中」として表示されます。スコアは入力欄から離れると自動保存されます。</p>' +
         now.matches.map((m, i) => adminMatchRow(m, i)).join('') +
         '<div class="spacer"></div><button class="btn sub" onclick="App.endStage(\'' + ev.id + '\')"><i class="fa-solid fa-arrows-rotate"></i> ' + label + 'をやめて新しく試合を設定する</button>' +
         '<div class="center"><button class="linkish" onclick="App.remakeMatches(\'' + ev.id + '\')">同じ' + label + 'で組み合わせを作り直す</button></div>';
     }
-    return h + '</div>';
+    return h + addMatchBox(ev) + '</div>';
+  }
+
+  /** 試合を1つずつ手で追加する（過去の記録の入力や、予定外の試合に） */
+  function addMatchBox(ev) {
+    const ts = teamsOf(ev.id);
+    if (ts.length < 2) return '';
+    const opts = sel => ts.map((t, i) => '<option value="' + t.key + '"' + (i === sel ? ' selected' : '') + '>' + t.key + 'チーム</option>').join('');
+    return '<details class="add-match"' + (ev.format ? '' : ' open') + '><summary class="muted clickable"><i class="fa-solid fa-plus"></i> 試合を手で追加する（過去の記録など）</summary>' +
+      '<div class="line"><select id="am-home">' + opts(0) + '</select><input class="score-in" type="number" inputmode="numeric" min="0" id="am-hs" placeholder="-">' +
+      '<span>-</span><input class="score-in" type="number" inputmode="numeric" min="0" id="am-as" placeholder="-"><select id="am-away">' + opts(1) + '</select></div>' +
+      '<div class="spacer"></div><button class="btn sub" onclick="App.addMatch(\'' + ev.id + '\')">この試合を追加</button></div></details>';
   }
 
   function adminMatchRow(m, i) {
@@ -1168,7 +1326,8 @@
       : m.status === 'done'
         ? '<span class="badge gray">終了</span><button class="linkish" style="margin:0" onclick="App.matchStatus(\'' + m.id + '\',\'\')">戻す</button>'
         : '<button class="btn sm" onclick="App.matchStatus(\'' + m.id + '\',\'live\')">試合開始</button>';
-    return '<div class="admin-match' + (m.status === 'live' ? ' live' : '') + '"><div class="am-head"><span class="muted">第' + (i + 1) + '試合' + (tour ? '　' + roundName(m.round, maxRoundOf(sameStage(m))) : '') + '</span><span class="am-st">' + stBtns + '</span></div>' +
+    return '<div class="admin-match' + (m.status === 'live' ? ' live' : '') + '"><div class="am-head"><span class="muted">第' + (i + 1) + '試合' + (tour ? '　' + roundName(m.round, maxRoundOf(sameStage(m))) : '') + '</span><span class="am-st">' + stBtns +
+      '<button class="icon-mini" title="この試合を削除" onclick="App.deleteMatch(\'' + m.id + '\')"><i class="fa-regular fa-trash-can"></i></button></span></div>' +
       '<div class="line">' + teamChip(m.event_id, m.home) +
       '<input class="score-in" type="number" inputmode="numeric" min="0" id="hs-' + m.id + '" value="' + v(m.home_score) + '" onchange="App.saveScore(\'' + m.id + '\')"' + disabled + '>' +
       '<span>-</span><input class="score-in" type="number" inputmode="numeric" min="0" id="as-' + m.id + '" value="' + v(m.away_score) + '" onchange="App.saveScore(\'' + m.id + '\')"' + disabled + '>' +
@@ -1365,7 +1524,15 @@
     if (S.page === 'admin' && !D().me.isAdmin) S.page = 'home';
     document.querySelectorAll('.nav-item').forEach(n => n.classList.toggle('active', n.dataset.page === S.page));
     const pages = { home: renderHome, events: renderEvents, matches: renderMatches, admin: renderAdmin };
+    // 開いている「▶ …」（details）は、描き直しても開いたままにする（見出しの文字で見分ける）
+    const keyOf = d => (d.querySelector('summary') || {}).textContent || '';
+    const openNow = new Set(), closedNow = new Set();
+    app.querySelectorAll('details').forEach(d => (d.open ? openNow : closedNow).add(keyOf(d)));
     app.innerHTML = S.avatarEdit ? renderAvatarEditor() : pages[S.page]();
+    app.querySelectorAll('details').forEach(d => {
+      const k = keyOf(d);
+      if (openNow.has(k)) d.open = true; else if (closedNow.has(k)) d.open = false;
+    });
   }
 
   // ===================================================================
@@ -1373,9 +1540,245 @@
   // ===================================================================
   const val = id => { const el = document.getElementById(id); return el ? el.value.trim() : ''; };
 
+  // ===================================================================
+  //  手元のデータへの反映（サーバーと同じ考え方で、すぐ画面に出すための近似）
+  //   同期が終わると、サーバーの正しいデータで置き換わるので、多少の違いはそこで直る
+  // ===================================================================
+  const numOrNull = v => (v === '' || v === null || v === undefined) ? null : Math.max(0, parseInt(v, 10) || 0);
+
+  /** 参加費の目安（初参加・紹介者・役職・開催日の参加費） */
+  function localFee(d, member, ev) {
+    const t = (d.titles || []).find(x => member.title && x.title === member.title);
+    let fee = t && t.fee !== null && t.fee !== undefined && t.fee !== '' ? Number(t.fee)
+      : (ev.fee_default !== null && ev.fee_default !== undefined && ev.fee_default !== '' ? Number(ev.fee_default) : Number(d.settings.default_fee) || 0);
+    const dateOf = {};
+    d.events.forEach(e => { dateOf[e.id] = e.date; });
+    const isFirst = m => !m.not_first &&
+      !d.attendance.some(a => a.member_id === m.id && a.status === 'yes' && a.event_id !== ev.id && (dateOf[a.event_id] || '') < ev.date && dateOf[a.event_id]) &&
+      !d.history.some(h => h.member_id === m.id && String(h.date).slice(0, 10) < ev.date);
+    if (fee > 0 && isFirst(member)) return { fee: 0, note: 'first' };
+    const referred = d.me.id === member.id ? (d.me.referred || []) : d.members.filter(x => x.referrer_id === member.id).map(x => x.id);
+    if (fee > 0 && referred.some(id => d.attendance.some(a => a.event_id === ev.id && a.member_id === id && a.status === 'yes') &&
+        isFirst(d.members.find(x => x.id === id) || { id: id }))) return { fee: 0, note: 'referrer' };
+    return { fee: fee, note: '' };
+  }
+  /** その人の今日以降・未払いの参加費を見直す */
+  function localRecalc(d, member) {
+    const t = todayStr();
+    d.attendance.forEach(a => {
+      if (a.member_id !== member.id || a.status !== 'yes' || a.paid || a.fee === undefined) return;
+      const ev = d.events.find(e => e.id === a.event_id);
+      if (!ev || ev.date < t) return;
+      const f = localFee(d, member, ev);
+      a.fee = f.fee; a.fee_note = f.note;
+    });
+  }
+  function localUpsertAttendance(d, member, eventId, status, newId) {
+    const ev = d.events.find(e => e.id === eventId);
+    if (!ev) return;
+    let a = d.attendance.find(x => x.event_id === eventId && x.member_id === member.id);
+    if (!a) { a = { id: newId, event_id: eventId, member_id: member.id, status: status, fee: 0, paid: false, fee_note: '' }; d.attendance.push(a); }
+    a.status = status;
+    if (status === 'yes' && !a.paid) { const f = localFee(d, member, ev); a.fee = f.fee; a.fee_note = f.note; }
+    localRecalc(d, member);
+  }
+  const memberIn = (d, id) => id === d.me.id ? Object.assign({}, d.members.find(m => m.id === id) || {}, d.me) : d.members.find(m => m.id === id);
+
+  const LOCAL = {
+    rsvp(d, p) { localUpsertAttendance(d, d.me, p.event_id, p.status, p.attendance_id); },
+    declareNotFirst(d) {
+      d.me.not_first = true;
+      const m = d.members.find(x => x.id === d.me.id); if (m) m.not_first = true;
+      localRecalc(d, d.me);
+    },
+    setAttendance(d, p) { const m = memberIn(d, p.member_id); if (m) localUpsertAttendance(d, m, p.event_id, p.status, p.attendance_id); },
+    setPayment(d, p) {
+      const a = d.attendance.find(x => x.id === p.attendance_id);
+      if (!a) return;
+      if (p.fee !== undefined) { a.fee = Number(p.fee) || 0; a.fee_note = ''; }
+      if (p.paid !== undefined) a.paid = !!p.paid;
+    },
+    saveEvent(d, p) {
+      const e = p.event;
+      const fields = { date: e.date, start_time: e.start_time || '', place: e.place || '', note: e.note || '',
+        fee_default: e.fee_default === '' || e.fee_default === undefined ? null : Number(e.fee_default), status: e.status || 'open' };
+      const cur = d.events.find(x => x.id === e.id);
+      if (cur) Object.assign(cur, fields);
+      else d.events.push(Object.assign({ id: e.id, format: '', stage: 1, published_at: '' }, fields));
+    },
+    deleteEvent(d, p) {
+      const id = p.event_id;
+      ['events', 'attendance', 'teams', 'matches', 'goals'].forEach(k => { d[k] = d[k].filter(x => (k === 'events' ? x.id : x.event_id) !== id); });
+    },
+    saveTeams(d, p) {
+      d.teams = d.teams.filter(t => t.event_id !== p.event_id);
+      p.teams.forEach(t => t.member_ids.forEach(id => d.teams.push({ event_id: p.event_id, team_key: t.key, bib_color: t.bib, member_id: id })));
+      const ev = d.events.find(e => e.id === p.event_id); if (ev) ev.published_at = '';
+    },
+    moveMember(d, p) {
+      const target = d.teams.find(t => t.event_id === p.event_id && t.team_key === p.team_key);
+      if (!target) return;
+      const cur = d.teams.find(t => t.event_id === p.event_id && t.member_id === p.member_id);
+      if (cur) { cur.team_key = target.team_key; cur.bib_color = target.bib_color; }
+      else d.teams.push({ event_id: p.event_id, team_key: target.team_key, bib_color: target.bib_color, member_id: p.member_id });
+      const ev = d.events.find(e => e.id === p.event_id); if (ev) ev.published_at = '';
+    },
+    saveMatches(d, p) {
+      const old = new Set(d.matches.filter(m => m.event_id === p.event_id && m.stage === p.stage).map(m => m.id));
+      d.goals = d.goals.filter(g => !old.has(g.match_id));
+      d.matches = d.matches.filter(m => !old.has(m.id)).concat(p.rows.map(r => Object.assign({
+        event_id: p.event_id, stage: p.stage, status: '', home_score: null, away_score: null, home_pk: null, away_pk: null,
+        youtube_url: '', next_match_id: '', next_side: '',
+      }, r)));
+      const ev = d.events.find(e => e.id === p.event_id); if (ev) { ev.format = p.format; ev.stage = p.stage; }
+    },
+    addMatch(d, p) {
+      const ev = d.events.find(e => e.id === p.event_id);
+      if (!ev) return;
+      d.matches.push({ id: p.id, event_id: ev.id, type: 'league', round: 1, slot: d.matches.filter(m => m.event_id === ev.id && m.stage === ev.stage).length,
+        home: p.home, away: p.away, home_score: numOrNull(p.home_score), away_score: numOrNull(p.away_score), home_pk: null, away_pk: null,
+        stage: ev.stage, status: p.status === 'done' ? 'done' : '', youtube_url: '', next_match_id: '', next_side: '' });
+      if (!ev.format) ev.format = 'league';
+    },
+    deleteMatch(d, p) {
+      const m = d.matches.find(x => x.id === p.match_id);
+      if (!m) return;
+      if (m.next_match_id) { const n = d.matches.find(x => x.id === m.next_match_id); if (n) n[m.next_side] = ''; }
+      d.goals = d.goals.filter(g => g.match_id !== m.id);
+      d.matches = d.matches.filter(x => x.id !== m.id);
+    },
+    endStage(d, p) {
+      const ev = d.events.find(e => e.id === p.event_id);
+      const ms = d.matches.filter(m => m.event_id === ev.id && m.stage === ev.stage);
+      const played = m => m.home_score !== null || m.away_score !== null || m.status === 'live' || m.status === 'done' || d.goals.some(g => g.match_id === m.id);
+      const keep = ms.filter(played);
+      d.matches = d.matches.filter(m => !(ms.includes(m) && !played(m)));
+      keep.forEach(m => { m.status = 'done'; });
+      ev.format = '';
+      if (keep.length) ev.stage += 1;
+    },
+    setMatchStatus(d, p) {
+      const m = d.matches.find(x => x.id === p.match_id);
+      if (!m) return;
+      if (p.status === 'live') d.matches.forEach(x => {
+        if (x.event_id === m.event_id && x.id !== m.id && x.status === 'live') x.status = x.home_score !== null && x.away_score !== null ? 'done' : '';
+      });
+      m.status = p.status;
+    },
+    saveScore(d, p) {
+      const m = d.matches.find(x => x.id === p.match_id);
+      if (!m) return;
+      m.home_score = numOrNull(p.home_score); m.away_score = numOrNull(p.away_score);
+      m.home_pk = numOrNull(p.home_pk); m.away_pk = numOrNull(p.away_pk);
+      if (m.type === 'tournament' && m.next_match_id) { // 勝ったチームを次の試合へ
+        const n = d.matches.find(x => x.id === m.next_match_id);
+        if (n) n[m.next_side] = Logic.winnerOf(m);
+      }
+    },
+    addGoal(d, p) {
+      const m = d.matches.find(x => x.id === p.match_id);
+      const t = m && d.teams.find(x => x.event_id === m.event_id && x.member_id === p.member_id);
+      if (!m || !t) return;
+      if (p.delta > 0) d.goals.push({ id: p.goal_id, event_id: m.event_id, match_id: m.id, member_id: p.member_id, team_key: t.team_key });
+      else {
+        const mine = d.goals.filter(g => g.match_id === m.id && g.member_id === p.member_id);
+        if (mine.length) { const last = mine[mine.length - 1]; d.goals = d.goals.filter(g => g !== last); }
+      }
+    },
+    setYoutube(d, p) { const m = d.matches.find(x => x.id === p.match_id); if (m) m.youtube_url = p.url; },
+    updateMember(d, p) {
+      const m = d.members.find(x => x.id === p.member_id);
+      if (!m) return;
+      Object.assign(m, p.patch);
+      if (p.patch.title !== undefined) m.title_pending = '';
+      if (m.id === d.me.id) Object.assign(d.me, p.patch);
+      if (p.patch.title !== undefined || p.patch.not_first !== undefined || p.patch.referrer_id !== undefined) localRecalc(d, memberIn(d, m.id));
+    },
+    approveTitle(d, p) {
+      const m = d.members.find(x => x.id === p.member_id);
+      if (!m) return;
+      if (p.approve) m.title = m.title_pending;
+      m.title_pending = '';
+    },
+    addMember(d, p) { d.members.push({ id: p.id, name: p.name, gender: p.gender, level: Number(p.level) || 3, title: '', role: 'member', active: true, hasAccount: false, avatar: '' }); },
+    saveLedger(d, p) { d.ledger.push(Object.assign({}, p.entry, { amount: Number(p.entry.amount) || 0 })); },
+    deleteLedger(d, p) { d.ledger = d.ledger.filter(l => l.id !== p.id); },
+    saveSettings(d, p) {
+      const st = p.settings;
+      Object.assign(d.settings, { club_name: st.club_name, default_fee: Number(st.default_fee) || 0, opening_balance: Number(st.opening_balance) || 0,
+        bib_colors: st.bib_colors.map(x => x.trim()).filter(Boolean) });
+    },
+    saveTitles(d, p) { d.titles = p.titles.filter(t => t.title).map(t => ({ title: t.title, fee: t.fee === '' ? null : Number(t.fee) })); },
+    setAvatar(d, p) {
+      const m = d.members.find(x => x.id === p.member_id);
+      const v = JSON.stringify(p.avatar);
+      if (m) m.avatar = v;
+      if (p.member_id === d.me.id) d.me.avatar = v;
+    },
+    updateMyProfile(d, p) {
+      ['name', 'gender', 'level', 'birth_year'].forEach(k => { if (p[k] !== undefined && p[k] !== '') d.me[k] = k === 'level' || k === 'birth_year' ? Number(p[k]) : p[k]; });
+      const m = d.members.find(x => x.id === d.me.id); if (m) Object.assign(m, { name: d.me.name, gender: d.me.gender });
+    },
+  };
+
+  // ===================================================================
+  //  チーム分け・対戦表づくりを画面側で一瞬で計算する（計算方法はサーバーと共通の logic.js）
+  // ===================================================================
+  /** 過去に同じチームになった回数（この開催日は除く）。アプリ導入前の実績も含める */
+  function pairCountsLocal(eventId) {
+    const groups = {};
+    D().teams.forEach(t => { if (t.event_id !== eventId) (groups[t.event_id + '|' + t.team_key] = groups[t.event_id + '|' + t.team_key] || []).push(t.member_id); });
+    D().history.forEach(h => { const k = 'H|' + h.date + '|' + h.session + '|' + h.team; (groups[k] = groups[k] || []).push(h.member_id); });
+    const counts = {};
+    Object.values(groups).forEach(ids => {
+      for (let i = 0; i < ids.length; i++) for (let j = i + 1; j < ids.length; j++) {
+        const k = Logic.pairKey_(ids[i], ids[j]); counts[k] = (counts[k] || 0) + 1;
+      }
+    });
+    return counts;
+  }
+
+  function doMakeTeams(eid, n) {
+    const ev = eventOf(eid);
+    const thisYear = new Date().getFullYear();
+    const players = attendeesOf(eid).map(a => memberIn(D(), a.member_id)).filter(Boolean).map(m => ({
+      id: m.id, gender: m.gender, level: Number(m.level) || 3, age: m.birth_year ? thisYear - m.birth_year : null,
+    }));
+    const known = players.filter(p => p.age !== null);
+    const avgAge = known.length ? known.reduce((s, p) => s + p.age, 0) / known.length : 30;
+    players.forEach(p => { if (p.age === null) p.age = avgAge; });
+    // やり直しのときは、いまと同じペアを避ける（ちゃんとメンツが変わるように）
+    const avoid = {};
+    teamsOf(eid).forEach(t => t.members.forEach(a => t.members.forEach(b => { if (a < b) avoid[Logic.pairKey_(a, b)] = 1; })));
+    const prevKeys = teamsOf(eid).map(t => t.key).join();
+    const result = Logic.divideTeams(players, n, pairCountsLocal(eid), avoid);
+    const bibs = D().settings.bib_colors || [];
+    const teams = result.map((members, i) => ({ key: Logic.TEAM_KEYS[i], bib: bibs[i % bibs.length] || '', member_ids: members.map(p => p.id) }));
+    Sync.queue('saveTeams', { event_id: eid, teams: teams }, 'チーム分けしました！');
+    // チーム数が変わったら、いまの部の対戦表だけ同じ形式で作り直す（同じなら試合の設定はそのまま）
+    const newKeys = Logic.TEAM_KEYS.slice(0, n).join();
+    if (ev.format && prevKeys && prevKeys !== newKeys) {
+      const cur = matchesOf(eid).filter(m => m.stage === ev.stage);
+      queueMatches(eid, ev.format, ev.format === 'league' ? maxRoundOf(cur) : 1);
+    }
+  }
+
+  /** いまの部の対戦表をつくって保存（リーグ戦は周回数、トーナメントは組み合わせをくじ引き） */
+  function queueMatches(eid, format, rounds, msg) {
+    const ev = eventOf(eid);
+    const keys = teamsOf(eid).map(t => t.key);
+    if (keys.length < 2) return alert('先にチーム分けをしてください');
+    const rows = format === 'league' ? Logic.buildLeague(keys, Math.max(1, rounds || 1)) : Logic.buildTournament(Logic.shuffle_(keys.slice()));
+    Sync.queue('saveMatches', { event_id: eid, stage: ev.stage, format: format, rows: rows }, msg);
+  }
+
   window.App = {
     go(page) { S.page = page; S.eventId = null; S.homeView = 'main'; S.avatarEdit = null; render(); window.scrollTo(0, 0); },
-    async reload() { try { S.data = await api('bootstrap'); render(); } catch (e) { alert(e.message); } },
+    async reload() {
+      // 送信待ちを先に送ってから、最新の状態を取り直す
+      try { await Sync.flush(); S.data = await api('bootstrap'); Sync.ops.forEach(o => { if (LOCAL[o.action]) LOCAL[o.action](S.data, o); }); render(); } catch (e) { alert(e.message); }
+    },
+    syncNow() { Sync.flush(); },
     authMode(m) { S.authMode = m; render(); },
     homeView(v) { S.homeView = v; render(); window.scrollTo(0, 0); },
     editAvatar(id) { S.avatarEdit = { id: id, cfg: Object.assign({}, avatarCfg(id)) }; render(); window.scrollTo(0, 0); },
@@ -1393,29 +1796,29 @@
       S.avatarEdit.cfg = Avatar.random(m.gender);
       const y = window.scrollY; render(); window.scrollTo(0, y);
     },
-    async avatarSave() {
+    avatarSave() {
       const ed = S.avatarEdit;
-      const ok = await act('setAvatar', { member_id: ed.id, avatar: ed.cfg }, 'キャラを保存しました');
-      if (ok) { S.avatarEdit = null; render(); }
+      S.avatarEdit = null;
+      Sync.queue('setAvatar', { member_id: ed.id, avatar: ed.cfg }, 'キャラを保存しました');
     },
     recordFy(v) { S.recordFy = v === 'all' ? 'all' : Number(v); render(); },
-    async saveProfile() {
+    saveProfile() {
       const p = readProfile();
       p.name = val('pf-name');
-      const ok = await act('updateMyProfile', p);
-      if (ok) toast(D().me.title_pending ? '保存しました。役職は管理者の承認後に反映されます' : 'プロフィールを保存しました');
+      if (!p.name) return alert('名前を入力してください');
+      Sync.queue('updateMyProfile', p, 'プロフィールを保存しました（参加費が変わる役職は、管理者の承認後に反映されます）');
     },
     approveTitle(id, ok) {
       const m = memberOf(id);
       if (!confirm(m.name + ' さんの「' + m.title_pending + '」を' + (ok ? '承認' : '却下') + 'しますか？')) return;
-      act('approveTitle', { member_id: id, approve: ok }, ok ? '承認しました' : '却下しました');
+      Sync.queue('approveTitle', { member_id: id, approve: ok }, ok ? '承認しました' : '却下しました');
     },
     notFirst() {
       if (!confirm('初参加ではない（前に参加したことがある）ですか？\n参加費が通常の金額に戻ります。')) return;
-      act('declareNotFirst', {}, '参加費を通常の金額に戻しました');
+      Sync.queue('declareNotFirst', {}, '参加費を通常の金額に戻しました');
     },
-    cancelJoin(eid) { if (confirm('参加を取り消しますか？')) act('rsvp', { event_id: eid, status: 'no' }, '参加を取り消しました'); },
-    addGoal(mid, memberId, delta) { act('addGoal', { match_id: mid, member_id: memberId, delta: delta }, delta > 0 ? 'ゴールを記録しました' : '取り消しました'); },
+    cancelJoin(eid) { if (confirm('参加を取り消しますか？')) Sync.queue('rsvp', { event_id: eid, status: 'no' }, '参加を取り消しました'); },
+    addGoal(mid, memberId, delta) { Sync.queue('addGoal', { match_id: mid, member_id: memberId, delta: delta, goal_id: Logic.newId_('S') }, delta > 0 ? 'ゴールを記録しました' : '取り消しました'); },
 
     async submitAuth() {
       const reg = S.authMode === 'register';
@@ -1429,62 +1832,101 @@
         setTimeout(() => Push.link(), 0); // ログインした人とこの端末を結びつける
         S.data = await api('bootstrap');
         S.page = 'home';
+        Sync.load();
         render();
         toast(reg ? '登録しました！ようこそ⚽' : 'ログインしました');
       } catch (e) { alert(e.message); }
     },
     async logout() {
       if (!confirm('ログアウトしますか？')) return;
+      await Sync.flush(); // 送信待ちを送ってからログアウト
       try { await api('logout'); } catch (e) { /* 失敗しても手元のログインは消す */ }
       S.homeView = 'main';
       Push.unlink(); // 自分でログアウトしたときだけ、この端末への通知を止める（日付が変わっての自動ログアウトでは止めない）
       clearLogin();
     },
     changePassword() {
-      act('changePassword', { oldPassword: document.getElementById('pw-old').value, newPassword: document.getElementById('pw-new').value }, 'パスワードを変更しました');
+      actNow('changePassword', { oldPassword: document.getElementById('pw-old').value, newPassword: document.getElementById('pw-new').value }, 'パスワードを変更しました');
     },
 
-    rsvp(eid, status) { act('rsvp', { event_id: eid, status: status }, status === 'yes' ? '参加で登録しました！' : '不参加で登録しました'); },
+    rsvp(eid, status) { Sync.queue('rsvp', { event_id: eid, status: status, attendance_id: Logic.newId_('A') }, status === 'yes' ? '参加で登録しました！' : '不参加で登録しました'); },
     openEvent(id) { S.eventId = id; render(); window.scrollTo(0, 0); },
     openMatches(id) { S.matchEventId = id; S.page = 'matches'; render(); window.scrollTo(0, 0); },
 
     // --- 管理：開催 ---
     adminTab(t) { S.adminTab = t; render(); },
     adminEvent(id) { S.adminEventId = id; render(); },
-    async createEvent() {
+    createEvent() {
       const date = val('ne-date');
       if (!date) return alert('日付を選んでください');
-      const before = new Set(D().events.map(e => e.id));
-      const ok = await act('saveEvent', { event: { date: date, start_time: val('ne-time'), place: val('ne-place'), fee_default: val('ne-fee'), status: 'open' } }, '開催日を作成しました');
-      if (ok) { const created = D().events.find(e => !before.has(e.id)); if (created) { S.adminEventId = created.id; render(); } }
+      const id = Logic.newId_('E');
+      // 過去の日付なら「終了」として作る（あとから記録を入力する用）
+      const status = date < todayStr() ? 'done' : 'open';
+      S.adminEventId = id;
+      Sync.queue('saveEvent', { event: { id: id, date: date, start_time: val('ne-time'), place: val('ne-place'), fee_default: val('ne-fee'), status: status } },
+        status === 'done' ? '過去の開催日を作成しました。参加者・チーム・試合を入力できます' : '開催日を作成しました');
     },
     updateEvent(id) {
-      act('saveEvent', { event: { id: id, date: val('ee-date'), start_time: val('ee-time'), place: val('ee-place'), fee_default: val('ee-fee'), status: val('ee-status'), note: val('ee-note') } }, '保存しました');
+      Sync.queue('saveEvent', { event: { id: id, date: val('ee-date'), start_time: val('ee-time'), place: val('ee-place'), fee_default: val('ee-fee'), status: val('ee-status'), note: val('ee-note') } }, '保存しました');
     },
     deleteEvent(id) {
       if (!confirm('この開催日を削除します。出欠・チーム・試合結果もすべて消え、元に戻せません。よろしいですか？')) return;
       S.adminEventId = null;
-      act('deleteEvent', { event_id: id }, '削除しました');
+      Sync.queue('deleteEvent', { event_id: id }, '削除しました');
     },
-    setAttendance(eid, mid, status) { act('setAttendance', { event_id: eid, member_id: mid, status: status }); },
-    setFee(aid, fee) { act('setPayment', { attendance_id: aid, fee: fee }, '参加費を変更しました'); },
-    setPaid(aid, paid) { act('setPayment', { attendance_id: aid, paid: paid }, paid ? '支払済にしました' : '未払いに戻しました'); },
+    setAttendance(eid, mid, status) { Sync.queue('setAttendance', { event_id: eid, member_id: mid, status: status, attendance_id: Logic.newId_('A') }); },
+    setFee(aid, fee) { Sync.queue('setPayment', { attendance_id: aid, fee: fee }, '参加費を変更しました'); },
+    setPaid(aid, paid) { Sync.queue('setPayment', { attendance_id: aid, paid: paid }, paid ? '支払済にしました' : '未払いに戻しました'); },
     checkTeamCount(people) {
       const err = teamCountError(people, parseInt(val('team-count'), 10));
       document.getElementById('tc-err').textContent = err;
       document.getElementById('team-btn').disabled = !!err;
     },
     makeTeams(eid) {
-      const err = teamCountError(attendeesOf(eid).length, parseInt(val('team-count'), 10));
+      const n = parseInt(val('team-count'), 10);
+      const err = teamCountError(attendeesOf(eid).length, n);
       if (err) { alert(err); return; }
-      const pub = isPublished(eventOf(eid)) ? '\n※配信済みの内容は下書きに戻り、みんなのマイページから一旦消えます。' : '';
-      if (teamsOf(eid).length && !confirm('チーム分けをやり直します。対戦表と入力済みのスコアも消えます。よろしいですか？' + pub)) return;
-      act('makeTeams', { event_id: eid, team_count: val('team-count') }, 'チーム分けしました！');
+      const ev = eventOf(eid);
+      const hadScores = matchesOf(eid).some(m => m.stage === ev.stage && (m.home_score !== null || m.away_score !== null));
+      const changeCount = teamsOf(eid).length && teamsOf(eid).length !== n && ev.format;
+      const pub = isPublished(ev) ? '\n※配信済みの内容は下書きに戻ります。確認後にもう一度配信してください。' : '';
+      if (teamsOf(eid).length && !confirm('チーム分けをやり直します。' + (changeCount && hadScores ? 'チーム数が変わるので、いまの' + FORMAT_LABEL[ev.format] + 'の組み合わせを作り直します（入力済みのスコアは消えます）。' : '試合の設定はそのまま残ります。') + pub)) return;
+      doMakeTeams(eid, n);
+    },
+    /** チームを手で決める：参加者1人のチームを変える（今のチームの組み合わせごと保存） */
+    assignTeam(eid, mid, key) {
+      const ev = eventOf(eid);
+      if (isPublished(ev) && !confirm('配信済みです。変更すると下書きに戻るので、確認後にもう一度配信してください。変更しますか？')) { render(); return; }
+      const bibs = D().settings.bib_colors || [];
+      const cur = {};
+      teamsOf(eid).forEach(t => { cur[t.key] = { key: t.key, bib: t.bib, member_ids: t.members.filter(id => id !== mid) }; });
+      if (key) {
+        if (!cur[key]) cur[key] = { key: key, bib: bibs[Logic.TEAM_KEYS.indexOf(key) % bibs.length] || '', member_ids: [] };
+        cur[key].member_ids.push(mid);
+      }
+      const teams = Object.values(cur).filter(t => t.member_ids.length).sort((a, b) => a.key.localeCompare(b.key));
+      Sync.queue('saveTeams', { event_id: eid, teams: teams });
+    },
+    importHistory(eid, session) {
+      if (teamsOf(eid).length && !confirm('今のチームを、チーム分け実績の内容で置き換えます。よろしいですか？')) return;
+      actNow('importHistoryTeams', { event_id: eid, session: session }, 'チーム分け実績を取り込みました');
+    },
+    addMatch(eid) {
+      const home = val('am-home'), away = val('am-away');
+      if (!home || !away || home === away) return alert('違う2チームを選んでください');
+      const ev = eventOf(eid);
+      const hs = val('am-hs'), as = val('am-as');
+      Sync.queue('addMatch', { event_id: eid, id: Logic.newId_('G'), home: home, away: away, home_score: hs, away_score: as,
+        status: ev.date < todayStr() && hs !== '' && as !== '' ? 'done' : '' }, '試合を追加しました');
+    },
+    deleteMatch(mid) {
+      if (!confirm('この試合を削除します。スコアと得点者も消えます。よろしいですか？')) return;
+      Sync.queue('deleteMatch', { match_id: mid }, '試合を削除しました');
     },
     moveMember(eid, mid, key) {
       if (!key) return;
       if (isPublished(eventOf(eid)) && !confirm('配信済みです。移動すると下書きに戻るので、確認後にもう一度配信してください。移動しますか？')) { render(); return; }
-      act('moveMember', { event_id: eid, member_id: mid, team_key: key }, '移動しました');
+      Sync.queue('moveMember', { event_id: eid, member_id: mid, team_key: key }, '移動しました');
     },
     publish(eid, on) {
       const ev = eventOf(eid);
@@ -1492,78 +1934,91 @@
         ? fmtDate(ev.date) + ' のチーム・ビブス・対戦表を、みんなのマイページに配信します。\n通知をオンにしている参加者には「チームが発表されました！」が届きます。よろしいですか？'
         : '配信を取り下げます。みんなのマイページからチーム・試合情報が消えます。よろしいですか？';
       if (!confirm(msg)) return;
-      act('publishTeams', { event_id: eid, publish: on }).then(ok => {
+      actNow('publishTeams', { event_id: eid, publish: on }).then(ok => {
         if (ok) toast(on ? '配信しました！' + (S.data.notice ? ' ' + S.data.notice : '') : '取り下げました');
       });
     },
     makeMatches(eid, format) {
-      act('makeMatches', { event_id: eid, format: format, rounds: format === 'league' ? (val('mf-rounds') || 1) : 1 }, FORMAT_LABEL[format] + 'の対戦表をつくりました');
+      queueMatches(eid, format, format === 'league' ? (parseInt(val('mf-rounds'), 10) || 1) : 1, FORMAT_LABEL[format] + 'の対戦表をつくりました');
     },
     remakeMatches(eid) {
       const ev = eventOf(eid);
       const cur = stagesOf(eid).find(st => st.stage === ev.stage);
       if (!cur || !confirm('いまの' + FORMAT_LABEL[ev.format] + 'の組み合わせを作り直します。この' + FORMAT_LABEL[ev.format] + 'で入力したスコア・得点者は消えます。よろしいですか？')) return;
-      act('makeMatches', { event_id: eid, format: ev.format, rounds: ev.format === 'league' ? maxRoundOf(cur.matches) : 1 }, '組み合わせを作り直しました');
+      queueMatches(eid, ev.format, ev.format === 'league' ? maxRoundOf(cur.matches) : 1, '組み合わせを作り直しました');
     },
     endStage(eid) {
       const label = FORMAT_LABEL[eventOf(eid).format] || '試合';
       if (!confirm(label + 'をやめて、新しく試合を設定しますか？\n終わった試合の結果は記録に残り、まだやっていない試合は消えます。')) return;
-      act('endStage', { event_id: eid }, 'リーグ戦かトーナメントかを選んでください');
+      Sync.queue('endStage', { event_id: eid }, 'リーグ戦かトーナメントかを選んでください');
     },
     matchStatus(mid, st) {
-      act('setMatchStatus', { match_id: mid, status: st }, st === 'live' ? '試合開始！みんなのマイページに表示されます' : st === 'done' ? '試合終了にしました' : '戻しました');
+      Sync.queue('setMatchStatus', { match_id: mid, status: st }, st === 'live' ? '試合開始！みんなのマイページに表示されます' : st === 'done' ? '試合終了にしました' : '戻しました');
     },
     pushOn() { Push.enable(); },
     pushOff() { if (confirm('この端末で通知を受け取らないようにしますか？')) Push.disable(); },
     pushLater() { try { localStorage.setItem(LATER_KEY, String(Date.now())); } catch (e) { /* 保存できなくても閉じるだけ */ } render(); },
-    testPush() { act('testPush', {}).then(ok => { if (ok && S.data.notice) toast(S.data.notice); }); },
+    testPush() { actNow('testPush', {}).then(ok => { if (ok && S.data.notice) toast(S.data.notice); }); },
     ackTeam(eid) { setAcked(eventOf(eid), true); render(); window.scrollTo(0, 0); },
     unackTeam(eid) { setAcked(eventOf(eid), false); render(); window.scrollTo(0, 0); },
-    async refresh() {
-      try { S.data = await api('bootstrap'); render(); toast('最新の状態にしました'); } catch (e) { alert(e.message); }
-    },
+    async refresh() { await App.reload(); toast('最新の状態にしました'); },
     saveScore(mid) {
-      act('saveScore', { match_id: mid, home_score: val('hs-' + mid), away_score: val('as-' + mid), home_pk: val('hp-' + mid), away_pk: val('ap-' + mid) }, 'スコアを保存しました');
+      Sync.queue('saveScore', { match_id: mid, home_score: val('hs-' + mid), away_score: val('as-' + mid), home_pk: val('hp-' + mid), away_pk: val('ap-' + mid) });
     },
-    setYoutube(mid) { act('setYoutube', { match_id: mid, url: val('yt-' + mid) }, '動画リンクを保存しました'); },
+    setYoutube(mid) {
+      const url = val('yt-' + mid);
+      if (url && !/^https:\/\/(www\.|m\.)?(youtube\.com|youtu\.be)\//.test(url)) return alert('YouTubeのURL（https://youtu.be/… など）を入れてください');
+      Sync.queue('setYoutube', { match_id: mid, url: url }, '動画リンクを保存しました');
+    },
 
     // --- 管理：お金 ---
     saveLedger() {
-      act('saveLedger', { entry: { date: val('lg-date'), kind: val('lg-kind'), category: val('lg-cat'), amount: val('lg-amount'), note: val('lg-note') } }, '記録しました');
+      const entry = { id: Logic.newId_('L'), date: val('lg-date'), kind: val('lg-kind') === 'in' ? 'in' : 'out', category: val('lg-cat') || 'その他', amount: val('lg-amount'), note: val('lg-note') };
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(entry.date)) return alert('日付を入力してください');
+      if (!(parseInt(entry.amount, 10) > 0)) return alert('金額を入力してください');
+      Sync.queue('saveLedger', { entry: entry }, '記録しました');
     },
-    deleteLedger(id) { if (confirm('この記録を削除しますか？')) act('deleteLedger', { id: id }, '削除しました'); },
+    deleteLedger(id) { if (confirm('この記録を削除しますか？')) Sync.queue('deleteLedger', { id: id }, '削除しました'); },
 
     // --- 管理：メンバー ---
-    addMember() { act('addMember', { name: val('am-name'), gender: val('am-gender'), level: val('am-level') }, '追加しました'); },
-    updateMember(id, patch) { act('updateMember', { member_id: id, patch: patch }, '保存しました'); },
+    addMember() {
+      const name = val('am-name');
+      if (!name) return alert('名前を入力してください');
+      if (D().members.some(m => m.name === name)) return alert('同じ名前のメンバーがいます');
+      Sync.queue('addMember', { id: Logic.newId_('M'), name: name, gender: val('am-gender') === '女' ? '女' : '男', level: val('am-level') }, '追加しました');
+    },
+    updateMember(id, patch) { Sync.queue('updateMember', { member_id: id, patch: patch }, '保存しました'); },
     renameMember(id) {
       const m = memberOf(id);
       const name = prompt('新しい名前', m.name);
-      if (name && name.trim() !== m.name) act('updateMember', { member_id: id, patch: { name: name.trim() } }, '名前を変更しました');
+      if (name && name.trim() !== m.name) {
+        if (D().members.some(x => x.name === name.trim() && x.id !== id)) return alert('同じ名前のメンバーがいます');
+        Sync.queue('updateMember', { member_id: id, patch: { name: name.trim() } }, '名前を変更しました');
+      }
     },
     resetPassword(id) {
-      if (confirm(memberOf(id).name + ' さんのパスワードをリセットします。本人が「はじめての人」から同じ名前で登録し直せるようになります。よろしいですか？')) act('resetPassword', { member_id: id }, 'リセットしました');
+      if (confirm(memberOf(id).name + ' さんのパスワードをリセットします。本人が「はじめての人」から同じ名前で登録し直せるようになります。よろしいですか？')) actNow('resetPassword', { member_id: id }, 'リセットしました');
     },
-    setRole(id, role) { act('setRole', { member_id: id, role: role }, role === 'admin' ? '管理者にしました' : '管理者を外しました'); },
+    setRole(id, role) { actNow('setRole', { member_id: id, role: role }, role === 'admin' ? '管理者にしました' : '管理者を外しました'); },
     transferOwner(id) {
-      if (confirm(memberOf(id).name + ' さんにオーナーを譲渡します。あなたは管理者になります。よろしいですか？')) act('transferOwner', { member_id: id }, '譲渡しました');
+      if (confirm(memberOf(id).name + ' さんにオーナーを譲渡します。あなたは管理者になります。よろしいですか？')) actNow('transferOwner', { member_id: id }, '譲渡しました');
     },
     mergeMembers() {
       const from = val('mg-from'), into = val('mg-into');
       if (from === into) return alert('違うメンバーを選んでください');
       if (confirm('「' + memberOf(from).name + '」の記録を「' + memberOf(into).name + '」に移して、「' + memberOf(from).name + '」を削除します。元に戻せません。よろしいですか？')) {
-        act('mergeMembers', { from_id: from, into_id: into }, '統合しました');
+        actNow('mergeMembers', { from_id: from, into_id: into }, '統合しました');
       }
     },
 
     // --- 管理：設定 ---
     saveSettings() {
-      act('saveSettings', { settings: { club_name: val('st-name'), default_fee: val('st-fee'), opening_balance: val('st-open'), bib_colors: val('st-bibs').split('\n') } }, '保存しました');
+      Sync.queue('saveSettings', { settings: { club_name: val('st-name'), default_fee: val('st-fee'), opening_balance: val('st-open'), bib_colors: val('st-bibs').split('\n') } }, '保存しました');
     },
     addTitleRow() { document.getElementById('titles-box').insertAdjacentHTML('beforeend', titleRow('', '')); },
     saveTitles() {
       const titles = Array.from(document.querySelectorAll('.title-row')).map(r => ({ title: r.querySelector('.tt-name').value, fee: r.querySelector('.tt-fee').value }));
-      act('saveTitles', { titles: titles }, '役職を保存しました');
+      Sync.queue('saveTitles', { titles: titles }, '役職を保存しました');
     },
   };
 
@@ -1584,8 +2039,15 @@
     if (S.token) {
       try { S.data = await api('bootstrap'); Push.link(); } catch (e) { /* トークン切れならログイン画面へ */ }
     }
+    if (S.data) {
+      // 前回送り切れなかった操作があれば、手元に反映してから送る
+      Sync.load();
+      Sync.ops.forEach(o => { try { if (LOCAL[o.action]) LOCAL[o.action](S.data, o); } catch (e) { /* 送れば正しくなる */ } });
+      if (Sync.ops.length) Sync.schedule(500);
+    }
     if (!S.data) await loadPublic();
     render();
+    Sync.badge();
     Push.init();
   })();
 
@@ -1596,17 +2058,22 @@
       toast('日付が変わったので、もう一度ログインしてください');
     }
   }
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) checkDayChange(); });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) checkDayChange();
+    else if (Sync.ops.length) Sync.flush(); // 別のアプリに切り替えたら、すぐ送る
+  });
+  window.addEventListener('pagehide', () => Sync.beacon()); // 閉じるときは返事を待たずに送る
 
   // 当日、チーム発表後のマイページを開いている間は30秒ごとに自動で更新（試合中のスコアを追いかけるため）
   setInterval(async () => {
     if (document.hidden || !S.token || !S.data || S.page !== 'home' || S.homeView === 'settings' || S.avatarEdit) return;
+    if (Sync.ops.length || Sync.busy) return; // 送信待ちがあるときは、送ったときに最新になる
     const ev = D().events.find(e => e.date === todayStr());
     const mine = ev && myAttendance(ev.id);
     if (!ev || !isPublished(ev) || !mine || mine.status !== 'yes') return;
     try {
       const data = await api('bootstrap', {}, true);
-      if (S.page === 'home' && S.homeView !== 'settings' && !S.avatarEdit) { S.data = data; render(); }
+      if (S.page === 'home' && S.homeView !== 'settings' && !S.avatarEdit && !Sync.ops.length) { S.data = data; requestRender(); }
     } catch (e) { /* 通信できなければ次の機会に */ }
   }, 30000);
   window.addEventListener('focus', checkDayChange);
