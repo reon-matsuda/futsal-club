@@ -18,8 +18,10 @@ function newId_(prefix) {
  * チーム分け本体。
  *   players: [{ id, gender, level, age }]、n: チーム数
  *   history: 過去に同じチームになった回数 { 'idA|idB': 回数 }
- *   avoid:   やり直す前の組み合わせ { 'idA|idB': 1 }（同じペアを避けて、やり直したらちゃんとメンツが変わるようにする）
- * 優先順位：①男女比・人数 ②熟練度 ③やり直し前と違う組み合わせ ④年齢 ⑤過去に同じチームになった回数
+ *   avoid:   その日すでに同じチームになったペアと回数 { 'idA|idB': 回数 }
+ *            （その日の全部の部のチーム＋その場でやり直した案すべて。やり直したらちゃんとメンツが変わるように）
+ * 優先順位：①男女比・人数 ②その日に同じチームになったペアを避ける ③熟練度 ④年齢 ⑤過去の開催日に同じチームになった回数
+ *   → 同じペアになってよいのは、男女の人数をそろえるためにどうしても必要なときだけ
  * 数回ちがう出発点から改善して、一番よいものを選ぶ（毎回同じ結果にならないよう乱数を使う）
  */
 function divideTeams(players, n, history, avoid) {
@@ -85,7 +87,7 @@ function teamPenalty_(teams, history, avoid) {
     for (let i = 0; i < t.length; i++) for (let j = i + 1; j < t.length; j++) {
       const k = pairKey_(t[i].id, t[j].id);
       if (history[k]) penalty += history[k] * 10;
-      if (avoid && avoid[k]) penalty += 60; // やり直し前と同じペアは避ける（熟練度のバランスよりは軽い）
+      if (avoid && avoid[k]) penalty += avoid[k] * 5000; // その日すでに組んだペアは避ける（男女比より軽く、熟練度より重い）
     }
   });
   return penalty;

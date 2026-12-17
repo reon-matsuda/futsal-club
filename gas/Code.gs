@@ -20,9 +20,10 @@ const SCHEMA = {
   Sessions:   ['token', 'member_id', 'expires_at'],
   // published_at：チーム・対戦表をメンバーに配信した日時（空＝下書き。管理者にしか見えない）
   // stage：その日の何部目の試合か（リーグ→トーナメント→… と切り替えるたびに増える）。format はいまの部の形式（空＝まだ選んでいない）
-  Events:     ['id', 'date', 'start_time', 'place', 'fee_default', 'status', 'format', 'note', 'created_at', 'published_at', 'stage'],
+  Events:     ['id', 'date', 'start_time', 'place', 'fee_default', 'status', 'format', 'note', 'created_at', 'published_at', 'stage', 'teams_fixed'],
   Attendance: ['id', 'event_id', 'member_id', 'status', 'fee', 'paid', 'paid_at', 'updated_at', 'fee_note'],
-  Teams:      ['event_id', 'team_key', 'bib_color', 'member_id'],
+  // stage：その日の第何部のチームか（リーグ戦を終えて組み直すと、次の部のチームになる。空欄は第1部）
+  Teams:      ['event_id', 'team_key', 'bib_color', 'member_id', 'stage'],
   Matches:    ['id', 'event_id', 'type', 'round', 'slot', 'home', 'away', 'home_score', 'away_score',
                'home_pk', 'away_pk', 'youtube_url', 'next_match_id', 'next_side', 'updated_at',
                'stage', 'status'], // status：''＝これから／'live'＝試合中／'done'＝終了
@@ -124,6 +125,7 @@ const API = {
   setPayment: req => setPayment_(req),
   makeTeams: req => makeTeams_(req),
   publishTeams: req => publishTeams_(req),
+  fixTeams: req => publishTeams_(Object.assign({}, req, { publish: true, fix: true })), // 「OK！このチームで決定」
   moveMember: req => moveMember_(req),
   makeMatches: req => makeMatches_(req),
   saveTeams: req => saveTeams_(req),
@@ -630,9 +632,9 @@ function buildData_(me) {
     members: members,
     // 日付が過ぎた開催日は、自動で「終了」として渡す（シートは書き換えない。毎晩の自動処理もいらない）
     events: events.map(e => Object.assign(strip_(e), { fee_default: num_(e.fee_default), stage: Number(e.stage) || 1,
-      status: String(e.date) < today ? 'done' : e.status })),
+      status: String(e.date) < today ? 'done' : e.status, teams_fixed: bool_(e.teams_fixed) })),
     attendance: attendance,
-    teams: readAll_('Teams').filter(visible).map(strip_),
+    teams: readAll_('Teams').filter(visible).map(t => Object.assign(strip_(t), { stage: stageOf_(t) })),
     matches: matches,
     goals: readAll_('Goals').filter(visible).map(g => ({ id: g.id, event_id: g.event_id, match_id: g.match_id, member_id: g.member_id, team_key: g.team_key })),
     titles: titlesList_(),
@@ -645,6 +647,16 @@ function buildData_(me) {
 // =====================================================================
 //  出欠・参加費
 // =====================================================================
+/** 行の「部」（空欄は第1部） */
+const stageOf_ = x => Number(x.stage) || 1;
+/** その開催日の、いまの部のチーム行 */
+const stageTeams_ = (ev, stage) => readAll_('Teams').filter(t => t.event_id === ev.id && stageOf_(t) === (stage || stageOf_(ev)));
+/** チームが固定されているか（OKを押した、または試合の形式が決まっている） */
+const teamsLocked_ = ev => bool_(ev.teams_fixed) || !!ev.format;
+function assertTeamsEditable_(ev) {
+  if (teamsLocked_(ev)) throw new Error('試合が始まっているので、チームは変更できません。「試合を終えて再度チーム分けする」から組み直してください');
+}
+
 function getEvent_(id) {
   const ev = readAll_('Events').find(e => e.id === id);
   if (!ev) throw new Error('開催日が見つかりません');
@@ -816,17 +828,24 @@ function makeTeams_(req) {
   const history = pairCounts_(ev.id);
   // やり直しのときは、いまの組み合わせと同じペアを避ける（同じメンツにならないように）
   const avoid = {};
-  const curTeams = readAll_('Teams').filter(t => t.event_id === ev.id);
-  curTeams.forEach(a => curTeams.forEach(b => { if (a.member_id < b.member_id && a.team_key === b.team_key) avoid[pairKey_(a.member_id, b.member_id)] = 1; }));
+  assertTeamsEditable_(ev);
+  const curTeams = stageTeams_(ev);
+  const dayTeams = readAll_('Teams').filter(t => t.event_id === ev.id);
+  dayTeams.forEach(a => dayTeams.forEach(b => {
+    if (a.member_id < b.member_id && a.team_key === b.team_key && stageOf_(a) === stageOf_(b)) {
+      const k = pairKey_(a.member_id, b.member_id); avoid[k] = (avoid[k] || 0) + 1;
+    }
+  }));
   const prevKeys = Array.from(new Set(curTeams.map(t => t.team_key))).sort();
   const teams = divideTeams(players, n, history, avoid);
 
   const bibs = getSettings_().bib_colors;
   const rows = [];
+  const stage = stageOf_(ev);
   teams.forEach((team, i) => team.forEach(p => rows.push({
-    event_id: ev.id, team_key: TEAM_KEYS[i], bib_color: bibs[i % bibs.length] || '', member_id: p.id,
+    event_id: ev.id, team_key: TEAM_KEYS[i], bib_color: bibs[i % bibs.length] || '', member_id: p.id, stage: stage,
   })));
-  deleteWhere_('Teams', t => t.event_id === ev.id);
+  deleteWhere_('Teams', t => t.event_id === ev.id && stageOf_(t) === stage);
   appendMany_('Teams', rows);
   update_('Events', ev._row, { published_at: '' }); // 中身が変わったので下書きに戻す
   // 試合の設定は残す：チーム数が同じなら対戦表（A対B…）はそのまま使える。
@@ -856,7 +875,7 @@ function pairCounts_(excludeEventId) {
   const groups = {};
   readAll_('Teams').forEach(t => {
     if (t.event_id === excludeEventId) return;
-    const k = t.event_id + '|' + t.team_key;
+    const k = t.event_id + '|' + stageOf_(t) + '|' + t.team_key;
     (groups[k] = groups[k] || []).push(t.member_id);
   });
   // アプリ導入前の実績（KUMIWAKE）も「同じチームになった回数」に含める
@@ -887,6 +906,8 @@ function pairCounts_(excludeEventId) {
 function saveTeams_(req) {
   const me = auth_(req, 'admin');
   const ev = getEvent_(req.event_id);
+  assertTeamsEditable_(ev);
+  const stage = stageOf_(ev);
   const known = new Set(readAll_('Members').map(m => m.id));
   const rows = [];
   const seen = new Set();
@@ -896,10 +917,10 @@ function saveTeams_(req) {
     (t.member_ids || []).forEach(id => {
       if (!known.has(id) || seen.has(id)) return; // 存在しない人・二重登録は無視
       seen.add(id);
-      rows.push({ event_id: ev.id, team_key: key, bib_color: t.bib || '', member_id: id });
+      rows.push({ event_id: ev.id, team_key: key, bib_color: t.bib || '', member_id: id, stage: stage });
     });
   });
-  deleteWhere_('Teams', t => t.event_id === ev.id);
+  deleteWhere_('Teams', t => t.event_id === ev.id && stageOf_(t) === stage);
   appendMany_('Teams', rows);
   update_('Events', ev._row, { published_at: '' }); // 中身が変わったので下書きに戻す
   return buildData_(me);
@@ -972,8 +993,10 @@ function importHistoryTeams_(req) {
   const bibs = getSettings_().bib_colors;
   const keyOf = {};
   teamNos.forEach((t, i) => { keyOf[t] = TEAM_KEYS[i] || ('T' + t); });
-  deleteWhere_('Teams', t => t.event_id === ev.id);
-  appendMany_('Teams', hist.map(h => ({ event_id: ev.id, team_key: keyOf[String(h.team)], bib_color: bibs[teamNos.indexOf(String(h.team)) % bibs.length] || '', member_id: h.member_id })));
+  assertTeamsEditable_(ev);
+  const stage = stageOf_(ev);
+  deleteWhere_('Teams', t => t.event_id === ev.id && stageOf_(t) === stage);
+  appendMany_('Teams', hist.map(h => ({ event_id: ev.id, team_key: keyOf[String(h.team)], bib_color: bibs[teamNos.indexOf(String(h.team)) % bibs.length] || '', member_id: h.member_id, stage: stage })));
   const att = readAll_('Attendance');
   const members = readAll_('Members');
   hist.forEach(h => {
@@ -991,9 +1014,13 @@ function publishTeams_(req) {
     update_('Events', ev._row, { published_at: '' });
     return buildData_(me);
   }
-  if (!readAll_('Teams').some(t => t.event_id === ev.id)) throw new Error('先にチーム分けをしてください');
-  update_('Events', ev._row, { published_at: now_() });
-  const notice = notifyTeamsPublished_(ev);
+  if (!stageTeams_(ev).length) throw new Error('先にチーム分けをしてください');
+  const patch = { published_at: now_() };
+  if (req.fix) patch.teams_fixed = true; // 「OK！このチームで決定」：配信と同時にチームを固定する
+  update_('Events', ev._row, patch);
+  // 過去の開催日（後から記録を入力している日）には通知を送らない
+  const today = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd');
+  const notice = String(ev.date) >= today ? notifyTeamsPublished_(Object.assign({}, ev, patch)) : '';
   return Object.assign(buildData_(me), { notice: notice });
 }
 
@@ -1049,7 +1076,7 @@ function notifyTeamsPublished_(ev) {
   if (!PropertiesService.getScriptProperties().getProperty('ONESIGNAL_API_KEY')) return '（通知は未設定です）';
   const going = new Set(readAll_('Attendance').filter(a => a.event_id === ev.id && a.status === 'yes').map(a => a.member_id));
   const teams = {};
-  readAll_('Teams').filter(t => t.event_id === ev.id && going.has(t.member_id)).forEach(t => {
+  stageTeams_(ev).filter(t => going.has(t.member_id)).forEach(t => {
     (teams[t.team_key] = teams[t.team_key] || { bib: t.bib_color, ids: [] }).ids.push(t.member_id);
   });
   const md = String(ev.date).slice(5).replace('-', '/').replace(/^0/, '');
@@ -1079,15 +1106,16 @@ function testPush_(req) {
 function moveMember_(req) {
   const me = auth_(req, 'admin');
   const ev = getEvent_(req.event_id);
+  assertTeamsEditable_(ev);
   update_('Events', ev._row, { published_at: '' }); // メンバーが動いたので下書きに戻す
-  const rows = readAll_('Teams').filter(t => t.event_id === req.event_id);
+  const rows = stageTeams_(ev);
   const cur = rows.find(t => t.member_id === req.member_id);
   const target = rows.find(t => t.team_key === req.team_key);
   if (!target) throw new Error('移動先のチームがありません');
   if (cur) {
     update_('Teams', cur._row, { team_key: target.team_key, bib_color: target.bib_color });
   } else {
-    append_('Teams', { event_id: req.event_id, team_key: target.team_key, bib_color: target.bib_color, member_id: req.member_id });
+    append_('Teams', { event_id: req.event_id, team_key: target.team_key, bib_color: target.bib_color, member_id: req.member_id, stage: stageOf_(ev) });
   }
   return buildData_(me);
 }
@@ -1102,7 +1130,7 @@ function moveMember_(req) {
 function makeMatches_(req) {
   const me = auth_(req, 'admin');
   const ev = getEvent_(req.event_id);
-  const keys = Array.from(new Set(readAll_('Teams').filter(t => t.event_id === ev.id).map(t => t.team_key))).sort();
+  const keys = Array.from(new Set(stageTeams_(ev).map(t => t.team_key))).sort();
   if (keys.length < 2) throw new Error('先にチーム分けをしてください');
   if (req.format !== 'league' && req.format !== 'tournament') throw new Error('リーグ戦かトーナメントかを選んでください');
   const format = req.format;
@@ -1135,9 +1163,22 @@ function endStage_(req) {
   const keep = new Set(ms.filter(played).map(m => m.id));
   const drop = new Set(ms.filter(m => !keep.has(m.id)).map(m => m.id));
   deleteWhere_('Matches', m => drop.has(m.id));
-  readAll_('Matches').filter(m => keep.has(m.id) && m.status !== 'done').forEach(m => update_('Matches', m._row, { status: 'done' }));
+  readAll_('Matches').filter(m => keep.has(m.id) && m.status !== 'done').forEach(m => update_('Matches', m._row, {
+    status: 'done', home_score: m.home_score === '' ? 0 : m.home_score, away_score: m.away_score === '' ? 0 : m.away_score,
+  }));
   // 1試合もやっていなければ同じ部をやり直し、やっていれば次の部へ
-  update_('Events', ev._row, { format: '', stage: keep.size ? stage + 1 : stage });
+  const next = keep.size ? stage + 1 : stage;
+  const patch = { format: '', stage: next };
+  if (req.next === 'same') {
+    // 同じチームのまま次の形式へ：今のチームを次の部にも写す（チームは固定のまま）
+    if (next !== stage) appendMany_('Teams', stageTeams_(ev, stage).map(t => ({ event_id: ev.id, team_key: t.team_key, bib_color: t.bib_color, member_id: t.member_id, stage: next })));
+    patch.teams_fixed = true;
+  } else {
+    // 組み直す：チームの固定を外し、新しいチームを配信するまでは下書き
+    patch.teams_fixed = '';
+    patch.published_at = '';
+  }
+  update_('Events', ev._row, patch);
   return buildData_(me);
 }
 
@@ -1155,7 +1196,12 @@ function setMatchStatus_(req) {
       update_('Matches', x._row, { status: num_(x.home_score) !== null && num_(x.away_score) !== null ? 'done' : '' });
     });
   }
-  update_('Matches', m._row, { status: st, updated_at: now_() });
+  const p = { status: st, updated_at: now_() };
+  if (st === 'done') { // 点が入らずに終わった試合は 0-0
+    if (m.home_score === '') p.home_score = 0;
+    if (m.away_score === '') p.away_score = 0;
+  }
+  update_('Matches', m._row, p);
   return buildData_(me);
 }
 
@@ -1190,17 +1236,25 @@ function addGoal_(req) {
   const me = auth_(req, 'admin');
   const m = readAll_('Matches').find(x => x.id === req.match_id);
   if (!m) throw new Error('試合が見つかりません');
-  const t = readAll_('Teams').find(x => x.event_id === m.event_id && x.member_id === req.member_id);
-  if (!t || (t.team_key !== m.home && t.team_key !== m.away)) throw new Error('この試合に出ていないメンバーです');
   if (Number(req.delta) < 0) {
-    const goals = readAll_('Goals').filter(g => g.match_id === m.id && g.member_id === req.member_id);
+    // 取り消し：ゴールの番号を指定されたらそのゴール、なければその人の最後のゴール
+    const goals = readAll_('Goals').filter(g => g.match_id === m.id && (req.goal_id ? g.id === req.goal_id : g.member_id === req.member_id));
     if (goals.length) {
       const lastId = goals[goals.length - 1].id;
       deleteWhere_('Goals', g => g.id === lastId);
     }
-  } else {
-    append_('Goals', { id: req.goal_id || newId_('S'), event_id: m.event_id, match_id: m.id, member_id: req.member_id, team_key: t.team_key, created_at: now_() });
+    return buildData_(me);
   }
+  let teamKey;
+  if (req.member_id) {
+    const t = readAll_('Teams').find(x => x.event_id === m.event_id && stageOf_(x) === stageOf_(m) && x.member_id === req.member_id);
+    if (!t || (t.team_key !== m.home && t.team_key !== m.away)) throw new Error('この試合に出ていないメンバーです');
+    teamKey = t.team_key;
+  } else { // 得点者なし（オウンゴール・わからない）
+    if (req.team_key !== m.home && req.team_key !== m.away) throw new Error('この試合のチームではありません');
+    teamKey = req.team_key;
+  }
+  append_('Goals', { id: req.goal_id || newId_('S'), event_id: m.event_id, match_id: m.id, member_id: req.member_id || '', team_key: teamKey, created_at: now_() });
   return buildData_(me);
 }
 
@@ -1506,8 +1560,10 @@ function newId_(prefix) {
  * チーム分け本体。
  *   players: [{ id, gender, level, age }]、n: チーム数
  *   history: 過去に同じチームになった回数 { 'idA|idB': 回数 }
- *   avoid:   やり直す前の組み合わせ { 'idA|idB': 1 }（同じペアを避けて、やり直したらちゃんとメンツが変わるようにする）
- * 優先順位：①男女比・人数 ②熟練度 ③やり直し前と違う組み合わせ ④年齢 ⑤過去に同じチームになった回数
+ *   avoid:   その日すでに同じチームになったペアと回数 { 'idA|idB': 回数 }
+ *            （その日の全部の部のチーム＋その場でやり直した案すべて。やり直したらちゃんとメンツが変わるように）
+ * 優先順位：①男女比・人数 ②その日に同じチームになったペアを避ける ③熟練度 ④年齢 ⑤過去の開催日に同じチームになった回数
+ *   → 同じペアになってよいのは、男女の人数をそろえるためにどうしても必要なときだけ
  * 数回ちがう出発点から改善して、一番よいものを選ぶ（毎回同じ結果にならないよう乱数を使う）
  */
 function divideTeams(players, n, history, avoid) {
@@ -1573,7 +1629,7 @@ function teamPenalty_(teams, history, avoid) {
     for (let i = 0; i < t.length; i++) for (let j = i + 1; j < t.length; j++) {
       const k = pairKey_(t[i].id, t[j].id);
       if (history[k]) penalty += history[k] * 10;
-      if (avoid && avoid[k]) penalty += 60; // やり直し前と同じペアは避ける（熟練度のバランスよりは軽い）
+      if (avoid && avoid[k]) penalty += avoid[k] * 5000; // その日すでに組んだペアは避ける（男女比より軽く、熟練度より重い）
     }
   });
   return penalty;
