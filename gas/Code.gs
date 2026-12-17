@@ -628,7 +628,9 @@ function buildData_(me) {
           not_first: bool_(me.not_first), referrer_id: me.referrer_id || '',
           referred: readAll_('Members').filter(m => m.referrer_id === me.id).map(m => m.id) },
     members: members,
-    events: events.map(e => Object.assign(strip_(e), { fee_default: num_(e.fee_default), stage: Number(e.stage) || 1 })),
+    // 日付が過ぎた開催日は、自動で「終了」として渡す（シートは書き換えない。毎晩の自動処理もいらない）
+    events: events.map(e => Object.assign(strip_(e), { fee_default: num_(e.fee_default), stage: Number(e.stage) || 1,
+      status: String(e.date) < today ? 'done' : e.status })),
     attendance: attendance,
     teams: readAll_('Teams').filter(visible).map(strip_),
     matches: matches,
@@ -715,7 +717,7 @@ function upsertAttendance_(ev, member, status, newId) {
 function rsvp_(req) {
   const me = auth_(req);
   const ev = getEvent_(req.event_id);
-  if (ev.status !== 'open') throw new Error('この開催日の受付は締め切られています');
+  if (ev.status !== 'open' || String(ev.date) < Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd')) throw new Error('この開催日の受付は締め切られています');
   upsertAttendance_(ev, me, req.status === 'yes' ? 'yes' : 'no', req.attendance_id);
   return buildData_(me);
 }

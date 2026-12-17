@@ -1155,6 +1155,7 @@
       '<label class="lbl">場所</label><input id="ee-place" value="' + esc(ev.place) + '">' +
       '<div class="row"><div><label class="lbl">参加費</label><input id="ee-fee" type="number" value="' + (ev.fee_default === null ? '' : ev.fee_default) + '"></div>' +
       '<div><label class="lbl">状態</label><select id="ee-status">' + ['open', 'closed', 'done'].map(s => '<option value="' + s + '"' + (ev.status === s ? ' selected' : '') + '>' + STATUS_LABEL[s] + '</option>').join('') + '</select></div></div>' +
+      '<p class="muted" style="margin:4px 0 0">日付が過ぎると、自動で「終了」になります。当日に受付を締めたいときだけ「締切」にしてください。</p>' +
       '<label class="lbl">お知らせ（メンバーに表示）</label><input id="ee-note" value="' + esc(ev.note) + '">' +
       '<div class="spacer"></div><div class="row"><button class="btn" onclick="App.updateEvent(\'' + ev.id + '\')">保存</button>' +
       '<button class="btn danger" style="flex:0 0 auto;width:auto" onclick="App.deleteEvent(\'' + ev.id + '\')"><i class="fa-solid fa-trash"></i></button></div></div>';
@@ -1601,7 +1602,8 @@
     saveEvent(d, p) {
       const e = p.event;
       const fields = { date: e.date, start_time: e.start_time || '', place: e.place || '', note: e.note || '',
-        fee_default: e.fee_default === '' || e.fee_default === undefined ? null : Number(e.fee_default), status: e.status || 'open' };
+        fee_default: e.fee_default === '' || e.fee_default === undefined ? null : Number(e.fee_default),
+        status: e.date < todayStr() ? 'done' : (e.status || 'open') }; // 日付が過ぎていたら自動で終了
       const cur = d.events.find(x => x.id === e.id);
       if (cur) Object.assign(cur, fields);
       else d.events.push(Object.assign({ id: e.id, format: '', stage: 1, published_at: '' }, fields));
