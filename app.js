@@ -1870,25 +1870,24 @@
     return counts;
   }
 
-  /** その場でやり直したチーム分けの案は、端末に覚えておく（アプリを開き直しても避けられるように） */
-  const draftsKey = eid => 'futsal_drafts_' + eid;
-  function rememberDraft(eid, groups) {
-    try {
-      const list = JSON.parse(localStorage.getItem(draftsKey(eid)) || '[]');
-      list.push(groups);
-      localStorage.setItem(draftsKey(eid), JSON.stringify(list.slice(-30)));
-    } catch (e) { /* 覚えられなくても動く */ }
-  }
-  /** その日に同じチームになったペアと回数（全部の部のチーム＋やり直した案） */
+  /** その日の試合実績：試合をした部で同じチームだったペアと回数（やり直しの下書きは数えない） */
   function dayPairCounts(eid) {
-    const counts = {};
-    const add = ids => { for (let i = 0; i < ids.length; i++) for (let j = i + 1; j < ids.length; j++) { const k = Logic.pairKey_(ids[i], ids[j]); counts[k] = (counts[k] || 0) + 1; } };
+    const played = {};
+    matchesOf(eid).forEach(m => { if (m.status || m.home_score !== null || m.away_score !== null) played[m.stage] = true; });
     const groups = {};
-    D().teams.filter(t => t.event_id === eid).forEach(t => { const k = (t.stage || 1) + '|' + t.team_key; (groups[k] = groups[k] || []).push(t.member_id); });
-    Object.values(groups).forEach(add);
-    try { JSON.parse(localStorage.getItem(draftsKey(eid)) || '[]').forEach(draft => draft.forEach(add)); } catch (e) { /* なければ無し */ }
+    D().teams.forEach(t => {
+      if (t.event_id !== eid || !played[t.stage || 1]) return;
+      const k = (t.stage || 1) + '|' + t.team_key;
+      (groups[k] = groups[k] || []).push(t.member_id);
+    });
+    const counts = {};
+    Object.values(groups).forEach(ids => { for (let i = 0; i < ids.length; i++) for (let j = i + 1; j < ids.length; j++) { const k = Logic.pairKey_(ids[i], ids[j]); counts[k] = (counts[k] || 0) + 1; } });
     return counts;
   }
+  /** 分け方の比較用（チーム名や並び順に関係なく、同じメンバー構成なら同じ文字列） */
+  const groupSig = groups => groups.map(g => g.slice().sort().join(',')).sort().join('|');
+  // 以前のバージョンで端末に覚えていた下書きは使わないので消しておく
+  try { Object.keys(localStorage).filter(k => k.indexOf('futsal_drafts_') === 0).forEach(k => localStorage.removeItem(k)); } catch (e) { /* なくても動く */ }
 
   function doMakeTeams(eid, n) {
     const ev = eventOf(eid);
@@ -1899,11 +1898,14 @@
     const known = players.filter(p => p.age !== null);
     const avgAge = known.length ? known.reduce((s, p) => s + p.age, 0) / known.length : 30;
     players.forEach(p => { if (p.age === null) p.age = avgAge; });
-    // その日すでに同じチームになったペアを避ける：その日の全部の部のチーム＋その場でやり直した案すべて
+    // その日の試合実績で同じチームだったペアを避ける
     const avoid = dayPairCounts(eid);
-    const prevKeys = teamsOf(eid, ev.stage, true).map(t => t.key).join();
-    const result = Logic.divideTeams(players, n, pairCountsLocal(eid), avoid);
-    rememberDraft(eid, result.map(t => t.map(p => p.id)));
+    const cur = teamsOf(eid, ev.stage, true);
+    const prevKeys = cur.map(t => t.key).join();
+    // やり直したのに、いま画面に出ているのと全く同じ分け方になったときだけ引き直す
+    const curSig = groupSig(cur.map(t => t.members));
+    let result = Logic.divideTeams(players, n, pairCountsLocal(eid), avoid);
+    for (let i = 0; i < 5 && groupSig(result.map(t => t.map(p => p.id))) === curSig; i++) result = Logic.divideTeams(players, n, pairCountsLocal(eid), avoid);
     const bibs = D().settings.bib_colors || [];
     const teams = result.map((members, i) => ({ key: Logic.TEAM_KEYS[i], bib: bibs[i % bibs.length] || '', member_ids: members.map(p => p.id) }));
     Sync.queue('saveTeams', { event_id: eid, teams: teams }, 'チーム分けしました！');

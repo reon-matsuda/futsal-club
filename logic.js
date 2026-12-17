@@ -87,7 +87,7 @@ function teamPenalty_(teams, history, avoid) {
     for (let i = 0; i < t.length; i++) for (let j = i + 1; j < t.length; j++) {
       const k = pairKey_(t[i].id, t[j].id);
       if (history[k]) penalty += history[k] * 10;
-      if (avoid && avoid[k]) penalty += avoid[k] * 5000; // その日すでに組んだペアは避ける（男女比より軽く、熟練度より重い）
+      if (avoid && avoid[k]) penalty += avoid[k] * 5000; // その日の試合で組んだペアは避ける（男女比より軽く、熟練度より重い）
     }
   });
   return penalty;

@@ -806,6 +806,25 @@ function deleteEvent_(req) {
 //  チーム分け（旧アプリのアルゴリズムを移植＋入れ替えによる改善を追加）
 //   優先順位：①男女比・人数 ②熟練度 ③年齢 ④過去に同じチームになった回数
 // =====================================================================
+/** その日の試合実績：試合（スコアか開始・終了の記録）がある部で、同じチームだったペアと回数 */
+function dayPlayedPairs_(eventId) {
+  const played = {};
+  readAll_('Matches').forEach(m => {
+    if (m.event_id === eventId && (m.status || m.home_score !== '' || m.away_score !== '')) played[stageOf_(m)] = true;
+  });
+  const groups = {};
+  readAll_('Teams').forEach(t => {
+    if (t.event_id !== eventId || !played[stageOf_(t)]) return;
+    const k = stageOf_(t) + '|' + t.team_key;
+    (groups[k] = groups[k] || []).push(t.member_id);
+  });
+  const avoid = {};
+  Object.values(groups).forEach(ids => ids.forEach(a => ids.forEach(b => {
+    if (a < b) { const k = pairKey_(a, b); avoid[k] = (avoid[k] || 0) + 1; }
+  })));
+  return avoid;
+}
+
 function makeTeams_(req) {
   const me = auth_(req, 'admin');
   const ev = getEvent_(req.event_id);
@@ -826,18 +845,18 @@ function makeTeams_(req) {
   players.forEach(p => { if (p.age === null) p.age = avgAge; });
 
   const history = pairCounts_(ev.id);
-  // やり直しのときは、いまの組み合わせと同じペアを避ける（同じメンツにならないように）
-  const avoid = {};
+  // その日の試合実績（試合をした部のチーム）で同じチームだったペアを避ける
   assertTeamsEditable_(ev);
   const curTeams = stageTeams_(ev);
-  const dayTeams = readAll_('Teams').filter(t => t.event_id === ev.id);
-  dayTeams.forEach(a => dayTeams.forEach(b => {
-    if (a.member_id < b.member_id && a.team_key === b.team_key && stageOf_(a) === stageOf_(b)) {
-      const k = pairKey_(a.member_id, b.member_id); avoid[k] = (avoid[k] || 0) + 1;
-    }
-  }));
+  const avoid = dayPlayedPairs_(ev.id);
   const prevKeys = Array.from(new Set(curTeams.map(t => t.team_key))).sort();
-  const teams = divideTeams(players, n, history, avoid);
+  // やり直したのに、いまと全く同じ分け方になったときだけ引き直す
+  const sig = groups => groups.map(g => g.slice().sort().join(',')).sort().join('|');
+  const curGroups = {};
+  curTeams.forEach(t => (curGroups[t.team_key] = curGroups[t.team_key] || []).push(t.member_id));
+  const curSig = sig(Object.values(curGroups));
+  let teams = divideTeams(players, n, history, avoid);
+  for (let i = 0; i < 5 && sig(teams.map(t => t.map(p => p.id))) === curSig; i++) teams = divideTeams(players, n, history, avoid);
 
   const bibs = getSettings_().bib_colors;
   const rows = [];
@@ -1629,7 +1648,7 @@ function teamPenalty_(teams, history, avoid) {
     for (let i = 0; i < t.length; i++) for (let j = i + 1; j < t.length; j++) {
       const k = pairKey_(t[i].id, t[j].id);
       if (history[k]) penalty += history[k] * 10;
-      if (avoid && avoid[k]) penalty += avoid[k] * 5000; // その日すでに組んだペアは避ける（男女比より軽く、熟練度より重い）
+      if (avoid && avoid[k]) penalty += avoid[k] * 5000; // その日の試合で組んだペアは避ける（男女比より軽く、熟練度より重い）
     }
   });
   return penalty;
