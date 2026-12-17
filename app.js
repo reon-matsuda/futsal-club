@@ -39,6 +39,7 @@
     pick: null,           // 得点者を選んでいる途中 { mid, side }
     matchDetail: null,    // 詳細を開いている試合
     matchEdit: null,      // 試合履歴の追加・修正 { eid, d: 下書き }
+    memberRec: null,      // オーナーが見ているメンバーの記録 { id, fy }
   };
 
   // ===================================================================
@@ -513,8 +514,9 @@
   }
 
   /** 自分の試合履歴（すべての開催日から、自分のチームが出た試合を集める） */
-  function myHistory() {
-    const me = D().me.id;
+  /** who を省略すると自分。オーナーがメンバーの記録を見るときは、そのメンバーを渡す */
+  function myHistory(who) {
+    const me = (who || D().me).id;
     const out = [];
     D().events.forEach(ev => {
       matchesOf(ev.id).forEach(m => {
@@ -873,8 +875,8 @@
   }
 
   // ----- 年度別の記録 -----
-  function recordData(fy) {
-    const d = D(), me = d.me, t = todayStr();
+  function recordData(fy, who) {
+    const d = D(), me = who || d.me, t = todayStr();
     const inFy = date => fy === 'all' || fyOf(date) === fy;
     const myYes = d.attendance.filter(a => a.member_id === me.id && a.status === 'yes')
       .map(a => eventOf(a.event_id)).filter(e => e && e.date <= t && inFy(e.date));
@@ -882,7 +884,7 @@
     const firstDate = [me.created_at].concat(d.attendance.filter(a => a.member_id === me.id).map(a => (eventOf(a.event_id) || {}).date))
       .filter(Boolean).sort()[0] || t;
     const held = d.events.filter(e => e.date <= t && inFy(e.date) && e.date >= firstDate && attendeesOf(e.id).length > 0);
-    const hist = myHistory().filter(h => h.ev.date <= t && inFy(h.ev.date) && h.res);
+    const hist = myHistory(who).filter(h => h.ev.date <= t && inFy(h.ev.date) && h.res);
     const goals = d.goals.filter(g => g.member_id === me.id && inFy((eventOf(g.event_id) || { date: '0000-01-01' }).date));
     return {
       events: myYes.sort((a, b) => b.date.localeCompare(a.date)),
@@ -899,8 +901,8 @@
    *  - 一緒に出た試合の勝率 → 最強の相棒
    *  - 相手チームにいたときの自分の勝率 → 天敵／よく対戦する相手 → 宿命のライバル
    */
-  function buddyStats(fy) {
-    const me = D().me.id, t = todayStr();
+  function buddyStats(fy, who) {
+    const me = (who || D().me).id, t = todayStr();
     const same = {}, withP = {}, withW = {}, vsP = {}, vsW = {}, vsL = {};
     const inc = (o, k) => { o[k] = (o[k] || 0) + 1; };
     D().events.forEach(ev => {
@@ -957,8 +959,8 @@
     };
   }
 
-  function renderBuddies(fy) {
-    const b = buddyStats(fy);
+  function renderBuddies(fy, who) {
+    const b = buddyStats(fy, who);
     if (!b.sameRank.length) return '';
     const medal = ['🥇', '🥈', '🥉'];
     const pct = (a, n) => Math.round(a / n * 100) + '%';
@@ -975,17 +977,22 @@
     return html + '</div>';
   }
 
-  function renderRecords() {
-    const d = D(), me = d.me;
+  /**
+   * 記録（参加回数・勝敗・相性・参加履歴）。
+   *  who を省略すると自分のマイページ用。オーナーがメンバーの記録を見るときは who にそのメンバーを渡す
+   */
+  function renderRecords(who) {
+    const d = D(), me = who || d.me, other = !!who;
     const years = Array.from(new Set(d.attendance.filter(a => a.member_id === me.id && a.status === 'yes')
       .map(a => eventOf(a.event_id)).filter(Boolean).map(e => fyOf(e.date))
-      .concat((d.history || []).filter(h => h.member_id === me.id).map(h => fyOf(h.date)))
+      .concat((d.history || []).filter(h => h.member_id === me.id).map(h => fyOf(String(h.date).slice(0, 10))))
       .concat([fyOf(todayStr())]))).sort((a, b) => b - a);
-    if (S.recordFy === null) S.recordFy = years[0];
-    const fy = S.recordFy;
-    const r = recordData(fy);
-    let html = '<div class="card"><div class="row" style="margin-bottom:10px"><h3 style="margin:0;border:none;padding:0"><i class="fa-solid fa-chart-simple"></i>あなたの記録</h3>' +
-      '<select style="flex:0 0 130px" onchange="App.recordFy(this.value)">' +
+    if (!other && S.recordFy === null) S.recordFy = years[0];
+    if (other && S.memberRec.fy === null) S.memberRec.fy = years[0];
+    const fy = other ? S.memberRec.fy : S.recordFy;
+    const r = recordData(fy, who);
+    let html = '<div class="card"><div class="row" style="margin-bottom:10px"><h3 style="margin:0;border:none;padding:0"><i class="fa-solid fa-chart-simple"></i>' + (other ? '記録' : 'あなたの記録') + '</h3>' +
+      '<select style="flex:0 0 130px" onchange="App.' + (other ? 'memberRecFy' : 'recordFy') + '(this.value)">' +
       years.map(y => '<option value="' + y + '"' + (fy === y ? ' selected' : '') + '>' + y + '年度</option>').join('') +
       '<option value="all"' + (fy === 'all' ? ' selected' : '') + '>通算</option></select></div>' +
       '<div class="stats">' +
@@ -997,7 +1004,7 @@
       stat((r.played ? Math.round(r.w / r.played * 100) : 0) + '<small>%</small>', '勝率（' + r.played + '試合）') +
       '</div></div>';
 
-    html += renderBuddies(fy);
+    html += renderBuddies(fy, who);
 
     // 参加履歴（開催日ごと。タップで試合とYouTubeを表示）
     html += '<div class="card"><h3><i class="fa-solid fa-clock-rotate-left"></i>参加履歴</h3>';
@@ -1014,14 +1021,46 @@
         res[w ? (w === myKeyIn(m) ? 'W' : 'L') : (m.type === 'league' ? 'D' : 'X')]++;
       });
       const g = D().goals.filter(x => x.event_id === ev.id && x.member_id === me.id).length;
+      // オーナーが見るときは、その日の参加費と支払い状況も出す
+      const att = other ? d.attendance.find(a => a.event_id === ev.id && a.member_id === me.id) : null;
+      const feeBadge = att && att.fee !== undefined ? ' <span class="badge ' + (att.fee === 0 ? 'gray' : att.paid ? 'ok' : 'warn') + '">' + (att.fee === 0 ? '0円' : yen(att.fee) + (att.paid ? ' 支払済' : ' 未払い')) + '</span>' : '';
       const summary = [res.W && res.W + '勝', res.D && res.D + '分', res.L && res.L + '敗'].filter(Boolean).join('') || (ms.length ? '' : '試合記録なし');
       const hasVideo = ms.some(m => m.youtube_url);
       html += '<details class="hist"><summary><span class="muted">' + fmtDate(ev.date, true) + '</span> ' +
         (team ? teamChip(ev.id, team.key) : '') + ' <b>' + summary + '</b>' +
-        (g ? ' <span class="badge ok">⚽' + g + '</span>' : '') + (hasVideo ? ' <i class="fa-brands fa-youtube" style="color:#f00"></i>' : '') + '</summary>' +
+        (g ? ' <span class="badge ok">⚽' + g + '</span>' : '') + (hasVideo ? ' <i class="fa-brands fa-youtube" style="color:#f00"></i>' : '') + feeBadge + '</summary>' +
         (ms.length ? ms.map(m => matchRow(m, myKeyIn(m))).join('') : '<p class="muted">試合の記録はありません。</p>') + '</details>';
     });
-    return html + '</div>';
+    html += '</div>';
+    // KUMIWAKE（アプリ以前）の記録：オーナーが見るときだけ、日付とチームを並べる
+    if (other) {
+      const inFy = date => fy === 'all' || fyOf(date) === fy;
+      const old = {};
+      (d.history || []).filter(h => h.member_id === me.id && inFy(String(h.date).slice(0, 10))).forEach(h => {
+        const dt = String(h.date).slice(0, 10);
+        (old[dt] = old[dt] || []).push(h.team + (h.session ? '（' + h.session + '）' : ''));
+      });
+      const dates = Object.keys(old).sort().reverse();
+      if (dates.length) html += '<div class="card"><h3><i class="fa-solid fa-box-archive"></i>KUMIWAKEの記録（アプリ以前）<span class="badge gray">' + dates.length + '日</span></h3>' +
+        dates.map(dt => '<div class="list-item"><span class="muted">' + fmtDate(dt, true) + '</span><span>' + old[dt].map(esc).join('・') + '</span></div>').join('') + '</div>';
+    }
+    return html;
+  }
+
+  /** オーナー：メンバーの記録を、本人のマイページと同じ形で見る（画面の上に重ねて出す） */
+  function memberRecordModal() {
+    const m = memberOf(S.memberRec.id);
+    if (!m) { S.memberRec = null; return ''; }
+    const yes = D().attendance.filter(a => a.member_id === m.id && a.status === 'yes').map(a => eventOf(a.event_id)).filter(Boolean)
+      .sort((a, b) => b.date.localeCompare(a.date));
+    const t = todayStr();
+    const past = yes.filter(e => e.date <= t), next = yes.filter(e => e.date > t);
+    return '<div class="modal-bg" onclick="if(event.target===this)App.memberRecord(null)"><div class="modal">' +
+      '<div class="md-head"><div style="display:flex;align-items:center;gap:10px">' + avatarOf(m.id, { face: true, size: 44 }) +
+      '<div><div class="md-title">' + nameTag(m.id) + ' さん</div><div class="muted">通算 ' + past.length + '回参加' +
+      (past.length ? '・最後に来た日 ' + fmtDate(past[0].date, true) : '') + (next.length ? '・次回 ' + fmtDate(next[next.length - 1].date) + ' 参加予定' : '') + '</div></div></div>' +
+      '<button class="icon-btn" onclick="App.memberRecord(null)" aria-label="閉じる"><i class="fa-solid fa-xmark"></i></button></div>' +
+      renderRecords(m) + '</div></div>';
   }
   const stat = (v, k) => '<div class="stat"><div class="v">' + v + '</div><div class="k">' + k + '</div></div>';
 
@@ -1661,6 +1700,7 @@
         '<div class="ref-line"><span class="muted">紹介者</span><select onchange="App.updateMember(\'' + m.id + '\',{referrer_id:this.value})">' +
           '<option value="">（なし）</option>' + list.filter(x => x.id !== m.id).map(x => '<option value="' + x.id + '"' + (m.referrer_id === x.id ? ' selected' : '') + '>' + esc(x.name) + '</option>').join('') + '</select></div>' +
         '<div class="row" style="margin-top:6px;justify-content:flex-end">' +
+        (isOwner ? '<button class="btn sub sm" style="flex:0 0 auto" onclick="App.memberRecord(\'' + m.id + '\')"><i class="fa-solid fa-clock-rotate-left"></i> 参加履歴</button>' : '') +
         '<button class="btn sub sm" style="flex:0 0 auto" onclick="App.renameMember(\'' + m.id + '\')">名前変更</button>' +
         '<button class="btn sub sm" style="flex:0 0 auto" onclick="App.editEmail(\'' + m.id + '\')">メール</button>' +
         (m.email && (m.role !== 'owner' || isOwner) ? '<button class="btn sub sm" style="flex:0 0 auto" onclick="App.sendResetMail(\'' + m.id + '\')">再設定メール</button>' : '') +
@@ -1764,9 +1804,10 @@
     });
     if (S.matchDetail && !S.matchEdit) app.insertAdjacentHTML('beforeend', matchDetail());
     if (S.matchEdit) app.insertAdjacentHTML('beforeend', matchEditor());
-    document.body.classList.toggle('modal-open', !!(S.matchDetail || S.matchEdit));
+    if (S.memberRec && !S.matchDetail && !S.matchEdit) app.insertAdjacentHTML('beforeend', memberRecordModal());
+    document.body.classList.toggle('modal-open', !!(S.matchDetail || S.matchEdit || S.memberRec));
     // 同じ画面を描き直しただけなら、下から出てくる動きをせず、スクロール位置もそのまま
-    const modalKey = S.matchEdit ? 'e' + S.matchEdit.d.id : S.matchDetail ? 'd' + S.matchDetail : '';
+    const modalKey = S.matchEdit ? 'e' + S.matchEdit.d.id : S.matchDetail ? 'd' + S.matchDetail : S.memberRec ? 'r' + S.memberRec.id : '';
     const bg = app.querySelector('.modal-bg');
     if (bg && modalKey === lastModalKey) { bg.classList.add('still'); bg.querySelector('.modal').scrollTop = modalScroll; }
     lastModalKey = modalKey;
@@ -2137,6 +2178,8 @@
       Sync.queue('setAvatar', { member_id: ed.id, avatar: ed.cfg }, 'キャラを保存しました');
     },
     recordFy(v) { S.recordFy = v === 'all' ? 'all' : Number(v); render(); },
+    memberRecord(id) { S.memberRec = id ? { id: id, fy: null } : null; render(); },
+    memberRecFy(v) { S.memberRec.fy = v === 'all' ? 'all' : Number(v); render(); },
     saveProfile() {
       const p = readProfile();
       p.name = val('pf-name');
