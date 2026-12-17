@@ -26,7 +26,10 @@ const SCHEMA = {
   Teams:      ['event_id', 'team_key', 'bib_color', 'member_id', 'stage'],
   Matches:    ['id', 'event_id', 'type', 'round', 'slot', 'home', 'away', 'home_score', 'away_score',
                'home_pk', 'away_pk', 'youtube_url', 'next_match_id', 'next_side', 'updated_at',
-               'stage', 'status'], // status：''＝これから／'live'＝試合中／'done'＝終了
+               'stage', 'status', 'home_members', 'away_members', 'label'],
+               // status：''＝これから／'live'＝試合中／'done'＝終了
+               // home_members / away_members：試合履歴で手入力したその試合の出場メンバー（カンマ区切りのID。空欄＝その部のチームのメンバー）
+               // label：手入力の試合の呼び名（決勝・準決勝など。空欄＝自動）
   // アプリ導入前のチーム分け実績（KUMIWAKEなど）。相性ランキングとチーム分けの重複回避にだけ使う
   TeamHistory: ['id', 'date', 'session', 'team', 'member_id', 'source'],
   Goals:      ['id', 'event_id', 'match_id', 'member_id', 'team_key', 'created_at'], // 1行＝1ゴール
@@ -131,6 +134,7 @@ const API = {
   saveTeams: req => saveTeams_(req),
   saveMatches: req => saveMatches_(req),
   addMatch: req => addMatch_(req),
+  saveMatchRecord: req => saveMatchRecord_(req),
   deleteMatch: req => deleteMatch_(req),
   importHistoryTeams: req => importHistoryTeams_(req),
   testPush: req => testPush_(req),
@@ -173,7 +177,7 @@ const BATCHABLE = {
   rsvp: 1, declareNotFirst: 1, updateMyProfile: 1, setAvatar: 1,
   setAttendance: 1, setPayment: 1, saveEvent: 1, deleteEvent: 1,
   saveTeams: 1, moveMember: 1, saveMatches: 1, addMatch: 1, deleteMatch: 1, endStage: 1, setMatchStatus: 1,
-  saveScore: 1, addGoal: 1, setYoutube: 1, importHistoryTeams: 1,
+  saveScore: 1, addGoal: 1, setYoutube: 1, importHistoryTeams: 1, saveMatchRecord: 1,
   saveLedger: 1, deleteLedger: 1, addMember: 1, updateMember: 1, approveTitle: 1, saveSettings: 1, saveTitles: 1,
 };
 
@@ -449,15 +453,17 @@ function register_(req) {
 function login_(req) {
   const name = String(req.name || '').trim();
   const m = readAll_('Members').find(x => x.name === name && bool_(x.active));
-  if (!m || !m.pass_hash || hash_(String(req.password || ''), m.salt) !== m.pass_hash) {
-    throw new Error('名前またはパスワードが違います');
-  }
+  const pw = String(req.password || '');
+  // 管理者が登録した人（パスワード未設定）は、パスワード空欄でログインできる
+  const ok = m && (m.pass_hash ? hash_(pw, m.salt) === m.pass_hash : pw === '');
+  if (!ok) throw new Error('名前またはパスワードが違います');
   return { token: createSession_(m.id) };
 }
 
 function changePassword_(req) {
   const me = auth_(req);
-  if (hash_(String(req.oldPassword || ''), me.salt) !== me.pass_hash) throw new Error('今のパスワードが違います');
+  // パスワード未設定の人（管理者が登録した人）は、今のパスワードなしで設定できる
+  if (me.pass_hash && hash_(String(req.oldPassword || ''), me.salt) !== me.pass_hash) throw new Error('今のパスワードが違います');
   if (String(req.newPassword || '').length < 4) throw new Error('パスワードは4文字以上にしてください');
   const salt = Utilities.getUuid();
   update_('Members', me._row, { pass_hash: hash_(req.newPassword, salt), salt: salt });
@@ -622,12 +628,14 @@ function buildData_(me) {
     home_score: num_(m.home_score), away_score: num_(m.away_score),
     home_pk: num_(m.home_pk), away_pk: num_(m.away_pk),
     stage: Number(m.stage) || 1, status: m.status || '',
+    home_members: idList_(m.home_members), away_members: idList_(m.away_members), label: m.label || '',
   }));
   return {
     me: { id: me.id, name: me.name, gender: me.gender, title: me.title, role: me.role, isAdmin: admin,
           level: Number(me.level) || LEVEL_DEFAULT, birth_year: num_(me.birth_year),
           created_at: String(me.created_at || '').slice(0, 10), avatar: me.avatar || '', title_pending: me.title_pending || '',
           not_first: bool_(me.not_first), referrer_id: me.referrer_id || '',
+          hasPassword: !!me.pass_hash,
           referred: readAll_('Members').filter(m => m.referrer_id === me.id).map(m => m.id) },
     members: members,
     // 日付が過ぎた開催日は、自動で「終了」として渡す（シートは書き換えない。毎晩の自動処理もいらない）
@@ -809,19 +817,22 @@ function deleteEvent_(req) {
 /** その日の試合実績：試合（スコアか開始・終了の記録）がある部で、同じチームだったペアと回数 */
 function dayPlayedPairs_(eventId) {
   const played = {};
-  readAll_('Matches').forEach(m => {
-    if (m.event_id === eventId && (m.status || m.home_score !== '' || m.away_score !== '')) played[stageOf_(m)] = true;
-  });
   const groups = {};
+  const add = (k, id) => { (groups[k] = groups[k] || new Set()).add(id); };
+  readAll_('Matches').forEach(m => {
+    if (m.event_id !== eventId || !(m.status || m.home_score !== '' || m.away_score !== '')) return;
+    played[stageOf_(m)] = true;
+    // 手入力の出場メンバーがある試合は、そのメンバーも「同じチーム」として数える
+    idList_(m.home_members).forEach(id => add(stageOf_(m) + '|' + m.home, id));
+    idList_(m.away_members).forEach(id => add(stageOf_(m) + '|' + m.away, id));
+  });
   readAll_('Teams').forEach(t => {
-    if (t.event_id !== eventId || !played[stageOf_(t)]) return;
-    const k = stageOf_(t) + '|' + t.team_key;
-    (groups[k] = groups[k] || []).push(t.member_id);
+    if (t.event_id === eventId && played[stageOf_(t)]) add(stageOf_(t) + '|' + t.team_key, t.member_id);
   });
   const avoid = {};
-  Object.values(groups).forEach(ids => ids.forEach(a => ids.forEach(b => {
+  Object.values(groups).forEach(set => { const ids = Array.from(set); ids.forEach(a => ids.forEach(b => {
     if (a < b) { const k = pairKey_(a, b); avoid[k] = (avoid[k] || 0) + 1; }
-  })));
+  })); });
   return avoid;
 }
 
@@ -1250,6 +1261,67 @@ function saveScore_(req) {
   return buildData_(me);
 }
 
+/** カンマ区切りのID → 配列 */
+const idList_ = v => String(v || '').split(',').map(x => x.trim()).filter(Boolean);
+
+/** その試合でメンバーがどちらのチームか（手入力の出場メンバーがあればそれ、なければその部のチーム）。出ていなければ '' */
+function sideKeyOf_(m, memberId) {
+  const hm = idList_(m.home_members), am = idList_(m.away_members);
+  if (hm.length || am.length) return hm.includes(memberId) ? m.home : am.includes(memberId) ? m.away : '';
+  const t = readAll_('Teams').find(x => x.event_id === m.event_id && stageOf_(x) === stageOf_(m) && x.member_id === memberId);
+  return t && (t.team_key === m.home || t.team_key === m.away) ? t.team_key : '';
+}
+
+/**
+ * 試合履歴の追加・修正（管理者）。出場メンバーはその日の参加者から手で選ぶ
+ *  req.match = { id, event_id, stage, type, label, home, away, home_score, away_score, home_pk, away_pk, home_members[], away_members[] }
+ *  修正で出場メンバーから外れた人のゴールは消し、チームが変わった人のゴールは付け替える
+ */
+function saveMatchRecord_(req) {
+  const me = auth_(req, 'admin');
+  const r = req.match || {};
+  const ev = getEvent_(r.event_id);
+  const home = String(r.home || ''), away = String(r.away || '');
+  if (!TEAM_KEYS.includes(home) || !TEAM_KEYS.includes(away) || home === away) throw new Error('対戦する2チームを選んでください');
+  const memberIds = new Set(readAll_('Members').map(x => x.id));
+  const hm = Array.from(new Set((r.home_members || []).map(String))).filter(id => memberIds.has(id));
+  const am = Array.from(new Set((r.away_members || []).map(String))).filter(id => memberIds.has(id) && !hm.includes(id));
+  if (!hm.length || !am.length) throw new Error('両チームの出場メンバーを選んでください');
+  const val = v => (v === '' || v === null || v === undefined) ? '' : Math.max(0, parseInt(v, 10) || 0);
+  const type = r.type === 'tournament' ? 'tournament' : 'league';
+  const stage = Math.max(1, parseInt(r.stage, 10) || Number(ev.stage) || 1);
+  const scored = val(r.home_score) !== '' && val(r.away_score) !== '';
+  const fields = {
+    type: type, home: home, away: away, stage: stage, label: type === 'tournament' ? String(r.label || '').slice(0, 20) : '',
+    home_score: val(r.home_score), away_score: val(r.away_score),
+    home_pk: type === 'tournament' ? val(r.home_pk) : '', away_pk: type === 'tournament' ? val(r.away_pk) : '',
+    home_members: hm.join(','), away_members: am.join(','), updated_at: now_(),
+  };
+  const cur = readAll_('Matches').find(x => x.id === r.id);
+  if (cur) {
+    if (cur.event_id !== ev.id) throw new Error('試合が見つかりません');
+    if (scored && cur.status !== 'live') fields.status = 'done';
+    update_('Matches', cur._row, fields);
+    const after = Object.assign({}, cur, fields);
+    // 出場メンバーが変わったら、ゴールを付け替える（出ていない人のゴールは消す）
+    // 行番号がずれないよう、付け替え（更新）を先にしてから、まとめて消す
+    const drop = new Set();
+    readAll_('Goals').filter(g => g.match_id === cur.id).forEach(g => {
+      const key = g.member_id ? sideKeyOf_(after, g.member_id) : (g.team_key === cur.home ? home : g.team_key === cur.away ? away : '');
+      if (!key) drop.add(g.id);
+      else if (key !== g.team_key) update_('Goals', g._row, { team_key: key });
+    });
+    if (drop.size) deleteWhere_('Goals', g => drop.has(g.id));
+  } else {
+    const same = readAll_('Matches').filter(m => m.event_id === ev.id && stageOf_(m) === stage);
+    append_('Matches', Object.assign({
+      id: r.id || newId_('G'), event_id: ev.id, round: 1, slot: same.length, youtube_url: '', next_match_id: '', next_side: '',
+      status: scored ? 'done' : '',
+    }, fields));
+  }
+  return buildData_(me);
+}
+
 /** 得点者の記録。delta=1 で1点追加、-1 で1点取り消し */
 function addGoal_(req) {
   const me = auth_(req, 'admin');
@@ -1266,9 +1338,8 @@ function addGoal_(req) {
   }
   let teamKey;
   if (req.member_id) {
-    const t = readAll_('Teams').find(x => x.event_id === m.event_id && stageOf_(x) === stageOf_(m) && x.member_id === req.member_id);
-    if (!t || (t.team_key !== m.home && t.team_key !== m.away)) throw new Error('この試合に出ていないメンバーです');
-    teamKey = t.team_key;
+    teamKey = sideKeyOf_(m, req.member_id);
+    if (!teamKey) throw new Error('この試合に出ていないメンバーです');
   } else { // 得点者なし（オウンゴール・わからない）
     if (req.team_key !== m.home && req.team_key !== m.away) throw new Error('この試合のチームではありません');
     teamKey = req.team_key;

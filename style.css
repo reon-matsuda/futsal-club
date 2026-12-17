@@ -555,3 +555,23 @@ body.modal-open { overflow: hidden; }
 .md-edit { margin: 4px 0; }
 .md-edit .line { justify-content: center; gap: 6px; }
 .danger-link { color: #c0392b !important; }
+
+/* ===== 試合履歴の追加・修正 ===== */
+.me-modal .lbl { margin-top: 10px; }
+.me-grid select { width: 100%; }
+.me-seg { display: flex; background: var(--bg); border-radius: 12px; padding: 3px; gap: 3px; }
+.me-seg button { flex: 1; border: 0; background: none; font: inherit; font-size: 14px; padding: 8px 6px; border-radius: 10px; color: var(--sub); cursor: pointer; }
+.me-seg button.on { background: #fff; color: var(--ink); font-weight: 700; box-shadow: 0 1px 4px rgba(0,0,0,.08); }
+.me-seg.sm { flex: 0 0 auto; }
+.me-seg.sm button { flex: 0 0 auto; min-width: 44px; padding: 5px 8px; font-size: 13px; }
+.me-seg.sm button.on:first-child { background: var(--coral); color: #fff; }
+.me-seg.sm button.on:last-child { background: var(--leaf); color: #fff; }
+.me-score { display: flex; align-items: center; gap: 6px; justify-content: center; }
+.me-score select { flex: 0 0 64px; width: 64px; }
+.me-score.pk { margin-top: 6px; font-size: 12px; }
+.me-mhead { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.me-mhead .muted { font-size: 12px; }
+.me-members { display: flex; flex-direction: column; margin-bottom: 8px; }
+.me-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 5px 0; border-bottom: 1px solid var(--line); }
+.me-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.modal-bg.still, .modal-bg.still .modal { animation: none; }
