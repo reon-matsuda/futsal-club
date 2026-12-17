@@ -654,6 +654,7 @@
   //  画面：ログイン／新規登録
   // ===================================================================
   function renderAuth() {
+    if (S.authMode === 'forgot' || S.authMode === 'reset') return renderAuthHero() + (S.authMode === 'reset' ? renderResetForm() : renderForgot());
     const reg = S.authMode === 'register';
     return '<div class="auth-hero">' + heroIllust() + '<div class="auth-title">' + esc((S.pub && S.pub.settings && S.pub.settings.club_name) || 'フットサル部') + '</div><div class="muted center">出欠・チーム・試合の記録</div></div>' +
       '<div class="card">' +
@@ -662,10 +663,31 @@
       '<label class="lbl">名前（参加名）</label><input id="au-name" autocomplete="username" placeholder="例：れおん">' +
       '<label class="lbl">' + (reg ? 'パスワード（4文字以上）' : 'パスワード') + '</label><input id="au-pass" type="password" autocomplete="' + (reg ? 'new-password' : 'current-password') + '">' +
       (reg ? '' : '<p class="muted" style="font-size:12px;margin:4px 0 0">管理者に登録してもらった人は、パスワードは空欄のままでログインできます。</p>') +
+      (reg ? '<label class="lbl">メールアドレス（任意）</label><input id="au-email" type="email" autocomplete="email" placeholder="パスワードを忘れたときの再設定に使います">' : '') +
       (reg ? profileFields({}) + referrerField() + '<p class="muted">これまでフォームで出欠していた人は、同じ参加名で登録すると過去の記録が引き継がれます。</p>' : '') +
       '<div class="spacer"></div><button class="btn" onclick="App.submitAuth()">' + (reg ? '登録してはじめる' : 'ログイン') + '</button>' +
       '</div>' +
-      (reg ? '' : '<p class="muted center">パスワードを忘れたら管理者にリセットしてもらってください。</p>');
+      (reg ? '' : '<div class="center"><button class="linkish" onclick="App.authMode(\'forgot\')">パスワードを忘れた方はこちら</button></div>');
+  }
+  function renderAuthHero() {
+    return '<div class="auth-hero">' + heroIllust() + '<div class="auth-title">' + esc((S.pub && S.pub.settings && S.pub.settings.club_name) || 'フットサル部') + '</div></div>';
+  }
+  /** パスワードを忘れた：登録したメールアドレスに再設定リンクを送る */
+  function renderForgot() {
+    return '<div class="card"><h3><i class="fa-solid fa-envelope"></i>パスワードの再設定</h3>' +
+      (S.forgotMsg ? '<div class="tip-box" style="margin-bottom:10px">' + esc(S.forgotMsg) + '</div>' : '<p class="muted">登録したメールアドレスを入れてください。パスワードを決め直すためのリンクを送ります。</p>') +
+      '<label class="lbl">メールアドレス</label><input id="fg-email" type="email" autocomplete="email">' +
+      '<div class="spacer"></div><button class="btn" onclick="App.requestReset()">再設定メールを送る</button>' +
+      '<p class="muted" style="font-size:12px">メールアドレスを登録していない人は、オーナー（管理者）にパスワードのリセットを頼んでください。リセット後は名前だけ（パスワード空欄）でログインできます。</p>' +
+      '<div class="center"><button class="linkish" onclick="App.authMode(\'login\')"><i class="fa-solid fa-chevron-left"></i> ログインに戻る</button></div></div>';
+  }
+  /** メールのリンクから開いた：新しいパスワードを決める */
+  function renderResetForm() {
+    return '<div class="card"><h3><i class="fa-solid fa-key"></i>新しいパスワードを決める</h3>' +
+      '<label class="lbl">新しいパスワード（4文字以上）</label><input id="rs-pass" type="password" autocomplete="new-password">' +
+      '<label class="lbl">もう一度</label><input id="rs-pass2" type="password" autocomplete="new-password">' +
+      '<div class="spacer"></div><button class="btn" onclick="App.submitReset()">このパスワードにする</button>' +
+      '<div class="center"><button class="linkish" onclick="App.authMode(\'login\')">やめてログイン画面へ</button></div></div>';
   }
 
   // ===================================================================
@@ -1011,6 +1033,8 @@
       '<div class="card"><h3><i class="fa-regular fa-user"></i>プロフィール</h3>' +
       '<label class="lbl">名前（参加名）</label><input id="pf-name" value="' + esc(me.name) + '">' +
       profileFields(me) +
+      '<label class="lbl">メールアドレス（任意）</label><input id="pf-email" type="email" autocomplete="email" value="' + esc(me.email || '') + '" placeholder="パスワードを忘れたときの再設定に使います">' +
+      '<p class="muted" style="font-size:12px;margin:4px 0 0">ほかのメンバーには見えません（管理者だけが見られます）。</p><div class="spacer"></div>' +
       '<button class="btn" onclick="App.saveProfile()">保存する</button></div>' +
       (me.hasPassword === false
         ? '<div class="card" id="pw-card"><h3><i class="fa-solid fa-key"></i>パスワードを決める</h3><p class="muted">いまは名前だけ（パスワード空欄）でログインできる状態です。パスワードを決めておくと、ほかの人があなたの名前でログインできなくなります。</p>' +
@@ -1623,6 +1647,7 @@
         '<div class="row"><div class="mc-name"><button class="mc-av" onclick="App.editAvatar(\'' + m.id + '\')" title="キャラを編集">' + avatarOf(m.id, { face: true, size: 34 }) + '</button>' + nameTag(m.id) +
         (m.role === 'owner' ? '<span class="badge owner">オーナー</span>' : m.role === 'admin' ? '<span class="badge admin">管理者</span>' : '') +
         (!m.hasAccount ? '<span class="badge gray">パスワードなし</span>' : '') +
+        (m.email ? '<span class="badge gray"><i class="fa-regular fa-envelope"></i> ' + esc(m.email) + '</span>' : '') +
         (m.birth_year ? '<span class="badge gray">' + (THIS_YEAR - m.birth_year) + '歳</span>' : '') +
         (m.title_pending ? '<span class="badge warn">「' + esc(m.title_pending) + '」承認待ち</span>' : '') + '</div>' +
         '<label style="flex:0 0 auto;font-size:12px"><input type="checkbox" style="width:auto"' + (m.active ? ' checked' : '') + ' onchange="App.updateMember(\'' + m.id + '\',{active:this.checked})"> 在籍</label></div>' +
@@ -1637,6 +1662,8 @@
           '<option value="">（なし）</option>' + list.filter(x => x.id !== m.id).map(x => '<option value="' + x.id + '"' + (m.referrer_id === x.id ? ' selected' : '') + '>' + esc(x.name) + '</option>').join('') + '</select></div>' +
         '<div class="row" style="margin-top:6px;justify-content:flex-end">' +
         '<button class="btn sub sm" style="flex:0 0 auto" onclick="App.renameMember(\'' + m.id + '\')">名前変更</button>' +
+        '<button class="btn sub sm" style="flex:0 0 auto" onclick="App.editEmail(\'' + m.id + '\')">メール</button>' +
+        (m.email && (m.role !== 'owner' || isOwner) ? '<button class="btn sub sm" style="flex:0 0 auto" onclick="App.sendResetMail(\'' + m.id + '\')">再設定メール</button>' : '') +
         (m.hasAccount && m.role !== 'owner' ? '<button class="btn sub sm" style="flex:0 0 auto" onclick="App.resetPassword(\'' + m.id + '\')">PWリセット</button>' : '') +
         (isOwner && m.role !== 'owner' && m.hasAccount ? '<button class="btn sub sm" style="flex:0 0 auto" onclick="App.setRole(\'' + m.id + '\',\'' + (m.role === 'admin' ? 'member' : 'admin') + '\')">' + (m.role === 'admin' ? '管理者を外す' : '管理者にする') + '</button>' : '') +
         (isOwner && m.role !== 'owner' && m.hasAccount ? '<button class="btn sub sm" style="flex:0 0 auto" onclick="App.transferOwner(\'' + m.id + '\')">オーナー譲渡</button>' : '') +
@@ -1967,6 +1994,7 @@
     updateMyProfile(d, p) {
       ['name', 'gender', 'level', 'birth_year'].forEach(k => { if (p[k] !== undefined && p[k] !== '') d.me[k] = k === 'level' || k === 'birth_year' ? Number(p[k]) : p[k]; });
       const m = d.members.find(x => x.id === d.me.id); if (m) Object.assign(m, { name: d.me.name, gender: d.me.gender });
+      if (p.email !== undefined) d.me.email = String(p.email).trim().toLowerCase();
     },
   };
 
@@ -2050,7 +2078,43 @@
       try { await Sync.flush(); S.data = await api('bootstrap'); Sync.ops.forEach(o => { if (LOCAL[o.action]) LOCAL[o.action](S.data, o); }); render(); } catch (e) { alert(e.message); }
     },
     syncNow() { Sync.flush(); },
-    authMode(m) { S.authMode = m; render(); },
+    authMode(m) { S.authMode = m; S.forgotMsg = ''; render(); },
+    async requestReset() {
+      const email = val('fg-email');
+      if (!email) return alert('メールアドレスを入力してください');
+      try { const r = await api('requestPasswordReset', { email: email }); S.forgotMsg = r.message; render(); } catch (e) { alert(e.message); }
+    },
+    async submitReset() {
+      const pw = document.getElementById('rs-pass').value, pw2 = document.getElementById('rs-pass2').value;
+      if (pw.length < 4) return alert('パスワードは4文字以上にしてください');
+      if (pw !== pw2) return alert('2回入れたパスワードが違います');
+      try {
+        const r = await api('resetPasswordByLink', { reset_token: S.resetToken, newPassword: pw });
+        S.resetToken = ''; S.authMode = 'login';
+        S.token = r.token;
+        localStorage.setItem(TOKEN_KEY, r.token);
+        localStorage.setItem(LOGIN_DAY_KEY, todayStr());
+        setTimeout(() => Push.link(), 0);
+        S.data = await api('bootstrap');
+        S.page = 'home';
+        Sync.load();
+        render();
+        toast('パスワードを決め直しました。次からは ' + r.name + ' ＋新しいパスワードでログインします');
+      } catch (e) { alert(e.message); }
+    },
+    editEmail(id) {
+      const m = memberOf(id);
+      const v = prompt(m.name + ' さんのメールアドレス（パスワード再設定のメールの送り先。空欄で削除）', m.email || '');
+      if (v === null) return;
+      const e = v.trim();
+      if (e && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e)) return alert('メールアドレスの形が正しくありません');
+      Sync.queue('updateMember', { member_id: id, patch: { email: e.toLowerCase() } }, e ? 'メールアドレスを保存しました' : 'メールアドレスを消しました');
+    },
+    sendResetMail(id) {
+      const m = memberOf(id);
+      if (!confirm(m.name + ' さん（' + m.email + '）に、パスワード再設定のメールを送りますか？\n本人がメールのリンクから新しいパスワードを決めます（1時間有効）。')) return;
+      actNow('sendResetMail', { member_id: id }).then(ok => { if (ok && S.data.notice) toast(S.data.notice); });
+    },
     homeView(v) { S.homeView = v; render(); window.scrollTo(0, 0); },
     editAvatar(id) { S.avatarEdit = { id: id, cfg: Object.assign({}, avatarCfg(id)) }; render(); window.scrollTo(0, 0); },
     avatarSet(key, value) {
@@ -2077,6 +2141,8 @@
       const p = readProfile();
       p.name = val('pf-name');
       if (!p.name) return alert('名前を入力してください');
+      p.email = val('pf-email');
+      if (p.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(p.email)) return alert('メールアドレスの形が正しくありません');
       Sync.queue('updateMyProfile', p, 'プロフィールを保存しました（参加費が変わる役職は、管理者の承認後に反映されます）');
     },
     approveTitle(id, ok) {
@@ -2094,7 +2160,7 @@
     async submitAuth() {
       const reg = S.authMode === 'register';
       const payload = { name: val('au-name'), password: document.getElementById('au-pass').value };
-      if (reg) Object.assign(payload, readProfile(), { referrer: val('pf-referrer') });
+      if (reg) Object.assign(payload, readProfile(), { referrer: val('pf-referrer'), email: val('au-email') });
       try {
         const r = await api(reg ? 'register' : 'login', payload);
         S.token = r.token;
@@ -2409,6 +2475,13 @@
     if (!GAS_URL || GAS_URL.indexOf('XXXX') !== -1) {
       $('#app').innerHTML = '<div class="card">config.js に GAS のURLを設定してください。</div>';
       return;
+    }
+    // パスワード再設定メールのリンクから開いたとき：合言葉を読み取り、アドレス欄からは消しておく
+    const rs = new URLSearchParams(location.search).get('reset');
+    if (rs) {
+      S.resetToken = rs; S.authMode = 'reset';
+      S.token = ''; localStorage.removeItem(TOKEN_KEY); localStorage.removeItem(LOGIN_DAY_KEY);
+      try { history.replaceState(null, '', location.pathname); } catch (e) { /* 消せなくても動く */ }
     }
     // 日付が変わっていたら、ログインをやり直してもらう（サーバー側でも翌0時で期限切れになる）
     if (S.token && localStorage.getItem(LOGIN_DAY_KEY) !== todayStr()) {

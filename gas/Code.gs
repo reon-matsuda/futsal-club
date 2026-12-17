@@ -16,7 +16,8 @@ const TZ = 'Asia/Tokyo';
 // ===== シート定義（1行目が見出し。列を増やすときはここに追記するだけ） =====
 const SCHEMA = {
   // level＝熟練度(1〜5)  birth_year＝生まれ年（年齢は毎年変わるので生まれ年で保存し、表示や計算のときに年齢へ換算）
-  Members:    ['id', 'name', 'pass_hash', 'salt', 'gender', 'level', 'title', 'role', 'active', 'created_at', 'birth_year', 'avatar', 'title_pending', 'not_first', 'referrer_id'],
+  Members:    ['id', 'name', 'pass_hash', 'salt', 'gender', 'level', 'title', 'role', 'active', 'created_at', 'birth_year', 'avatar', 'title_pending', 'not_first', 'referrer_id', 'email'],
+  // email：パスワード再設定のメールを送る先（任意。本人と管理者にしか見えない）
   Sessions:   ['token', 'member_id', 'expires_at'],
   // published_at：チーム・対戦表をメンバーに配信した日時（空＝下書き。管理者にしか見えない）
   // stage：その日の何部目の試合か（リーグ→トーナメント→… と切り替えるたびに増える）。format はいまの部の形式（空＝まだ選んでいない）
@@ -113,6 +114,9 @@ const API = {
   bootstrap: req => buildData_(auth_(req)),
   batch: req => batch_(req),
   changePassword: req => changePassword_(req),
+  // パスワードを忘れた人：メールアドレス宛てに再設定リンクを送る → リンクから新しいパスワードを決める
+  requestPasswordReset: req => requestPasswordReset_(req),
+  resetPasswordByLink: req => resetPasswordByLink_(req),
   updateMyProfile: req => updateMyProfile_(req),
   setAvatar: req => setAvatar_(req),
   approveTitle: req => approveTitle_(req),
@@ -148,6 +152,7 @@ const API = {
   addMember: req => addMemberByAdmin_(req),
   updateMember: req => updateMember_(req),
   resetPassword: req => resetPassword_(req),
+  sendResetMail: req => sendResetMail_(req),
   mergeMembers: req => mergeMembers_(req),
   saveSettings: req => saveSettings_(req),
   saveTitles: req => saveTitles_(req),
@@ -424,6 +429,8 @@ function register_(req) {
   if (existing && existing.pass_hash) throw new Error('その名前はすでに登録されています。ログインしてください');
   const prof = profileFromReq_(req);
   const ref = referrerFromReq_(req, existing ? existing.id : '');
+  const email = emailFromReq_(req.email);
+  if (email) prof.email = email; // 任意。入れた人だけ
   const salt = Utilities.getUuid();
   let memberId;
 
@@ -444,7 +451,7 @@ function register_(req) {
       title: hasOwner ? titlePatch_(prof.title, '').title : prof.title,
       title_pending: hasOwner ? titlePatch_(prof.title, '').title_pending : '',
       role: hasOwner ? 'member' : 'owner', // 最初の登録者がオーナー
-      active: true, created_at: now_(), not_first: ref.not_first, referrer_id: ref.referrer_id,
+      active: true, created_at: now_(), not_first: ref.not_first, referrer_id: ref.referrer_id, email: email,
     });
   }
   return { token: createSession_(memberId) };
@@ -480,6 +487,7 @@ function updateMyProfile_(req) {
   // オーナーは自分で承認できる立場なので即反映。それ以外は参加費が変わる役職だけ承認待ち
   const tp = me.role === 'owner' ? { title: prof.title, title_pending: '' } : titlePatch_(prof.title, me.title);
   const patch = Object.assign({ name: name }, prof, tp);
+  if (req.email !== undefined) patch.email = emailFromReq_(req.email);
   update_('Members', me._row, patch);
   const updated = Object.assign({}, me, patch);
   recalcUpcomingFees_(updated);
@@ -605,6 +613,7 @@ function buildData_(me) {
       o.title_pending = m.title_pending || '';
       o.not_first = bool_(m.not_first);
       o.referrer_id = m.referrer_id || '';
+      o.email = m.email || ''; // パスワード再設定のメールを送るため
     }
     return o;
   });
@@ -635,7 +644,7 @@ function buildData_(me) {
           level: Number(me.level) || LEVEL_DEFAULT, birth_year: num_(me.birth_year),
           created_at: String(me.created_at || '').slice(0, 10), avatar: me.avatar || '', title_pending: me.title_pending || '',
           not_first: bool_(me.not_first), referrer_id: me.referrer_id || '',
-          hasPassword: !!me.pass_hash,
+          hasPassword: !!me.pass_hash, email: me.email || '',
           referred: readAll_('Members').filter(m => m.referrer_id === me.id).map(m => m.id) },
     members: members,
     // 日付が過ぎた開催日は、自動で「終了」として渡す（シートは書き換えない。毎晩の自動処理もいらない）
@@ -1411,6 +1420,7 @@ function updateMember_(req) {
     if (readAll_('Members').some(x => x.name === nm && x.id !== m.id)) throw new Error('同じ名前のメンバーがいます');
     patch.name = nm;
   }
+  if (p.email !== undefined) patch.email = emailFromReq_(p.email);
   if (p.gender !== undefined) patch.gender = p.gender === '女' ? '女' : '男';
   if (p.level !== undefined) patch.level = clampLevel_(p.level);
   if (p.birth_year !== undefined) patch.birth_year = num_(p.birth_year) || '';
@@ -1445,6 +1455,83 @@ function resetPassword_(req) {
   update_('Members', m._row, { pass_hash: '', salt: '' }); // 本人が同じ名前で登録し直せる状態に
   deleteWhere_('Sessions', s => s.member_id === m.id);
   return buildData_(me);
+}
+
+// ===== パスワード再設定（メール） =====
+// 再設定リンクの行き先。画面から送られてきたURLは使わない（偽サイトへのリンクを送らされないように）
+const APP_URL_DEFAULT = 'https://reon-matsuda.github.io/futsal-club/';
+const appUrl_ = () => PropertiesService.getScriptProperties().getProperty('APP_URL') || APP_URL_DEFAULT;
+const RESET_TTL_SEC = 60 * 60; // リンクの有効期限：1時間
+
+/** メールアドレスの入力をそろえる（空欄OK。形がおかしければエラー） */
+function emailFromReq_(v) {
+  const e = String(v || '').trim().toLowerCase();
+  if (!e) return '';
+  if (e.length > 120 || !/^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+$/.test(e)) throw new Error('メールアドレスの形が正しくありません');
+  return e;
+}
+/** 合言葉（トークン）はそのまま保存せず、ハッシュにして保存する */
+const resetKey_ = token => 'pwr_' + hash_(String(token), 'pw-reset');
+
+/** 再設定リンクを作ってメールで送る */
+function mailResetLinks_(email, list) {
+  const lines = list.map(m => {
+    const token = Utilities.getUuid().replace(/-/g, '') + Utilities.getUuid().replace(/-/g, '');
+    CacheService.getScriptCache().put(resetKey_(token), m.id, RESET_TTL_SEC);
+    return { name: m.name, url: appUrl_() + '?reset=' + token };
+  });
+  const club = getSettings_().club_name || 'フットサル部';
+  const body = club + ' のパスワード再設定のご案内です。\n\n' +
+    lines.map(l => '【' + l.name + ' さん】\n下のリンクを開いて、新しいパスワードを決めてください。\n' + l.url).join('\n\n') +
+    '\n\nリンクの有効期限は1時間です。1回使うと無効になります。\n心当たりがない場合は、このメールは無視してください（パスワードは変わりません）。';
+  MailApp.sendEmail({ to: email, subject: '【' + club + '】パスワード再設定', body: body, name: club, noReply: true });
+}
+
+/**
+ * パスワードを忘れた人：メールアドレスを入れると、そのアドレスを登録しているメンバーに再設定リンクを送る
+ * 登録されているかどうかは答えない（他人のアドレスを調べられないように）
+ */
+function requestPasswordReset_(req) {
+  const email = emailFromReq_(req.email);
+  if (!email) throw new Error('メールアドレスを入力してください');
+  const msg = '登録されているメールアドレスなら、パスワード再設定のメールを送りました。1時間以内にメールのリンクを開いてください。届かないときは管理者に連絡してください。';
+  const cache = CacheService.getScriptCache();
+  const limitKey = 'pwr_limit_' + hash_(email, 'pw-limit');
+  if (cache.get(limitKey)) return { ok: true, message: msg }; // 連打・いたずら防止：同じアドレスへは2分に1回まで
+  cache.put(limitKey, '1', 120);
+  const list = readAll_('Members').filter(m => bool_(m.active) && String(m.email || '').toLowerCase() === email);
+  if (list.length) mailResetLinks_(email, list);
+  return { ok: true, message: msg };
+}
+
+/** 再設定リンクから新しいパスワードを決める。そのままログインした状態になる */
+function resetPasswordByLink_(req) {
+  const cache = CacheService.getScriptCache();
+  const key = resetKey_(req.reset_token || '');
+  const memberId = req.reset_token ? cache.get(key) : null;
+  if (!memberId) throw new Error('このリンクは期限切れか、すでに使われています。もう一度「パスワードを忘れた」からやり直してください');
+  const pw = String(req.newPassword || '');
+  if (pw.length < 4) throw new Error('パスワードは4文字以上にしてください');
+  const m = readAll_('Members').find(x => x.id === memberId && bool_(x.active));
+  if (!m) throw new Error('メンバーが見つかりません');
+  const salt = Utilities.getUuid();
+  update_('Members', m._row, { pass_hash: hash_(pw, salt), salt: salt });
+  cache.remove(key); // 1回使ったら無効
+  deleteWhere_('Sessions', x => x.member_id === m.id); // ほかの端末のログインは切る
+  return { token: createSession_(m.id), name: m.name };
+}
+
+/** 管理者が、メンバーの登録アドレスへ再設定メールを送る */
+function sendResetMail_(req) {
+  const me = auth_(req, 'admin');
+  const m = readAll_('Members').find(x => x.id === req.member_id);
+  if (!m) throw new Error('メンバーが見つかりません');
+  if (m.role === 'owner' && me.role !== 'owner') throw new Error('オーナーのパスワードは変更できません');
+  if (!m.email) throw new Error('このメンバーはメールアドレスが登録されていません');
+  mailResetLinks_(m.email, [m]);
+  const data = buildData_(me);
+  data.notice = m.name + ' さん（' + m.email + '）に再設定メールを送りました';
+  return data;
 }
 
 /** 重複メンバーの統合（例：「新井田」と「新井田恵介」）。from の記録を into に移して from を消す */
